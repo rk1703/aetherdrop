@@ -3,9 +3,13 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 import 'core/models/device.dart';
 import 'core/models/file_metadata.dart';
 import 'core/models/transfer_session.dart';
+import 'core/crypto/crypto_service.dart';
+import 'core/storage/keychain_service.dart';
+import 'features/identity/pairing_service.dart';
 import 'network/smart_router.dart';
 import 'network/webrtc_service.dart';
 
@@ -54,10 +58,22 @@ class AetherDropHomeScreen extends StatefulWidget {
 
 class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   int _selectedIndex = 0;
-  
-  late final Device _localDevice;
-  late final SmartRouter _smartRouter;
+
+  Device _localDevice = Device(
+    id: 'node_init',
+    alias: 'Aether Node',
+    platform: DevicePlatform.unknown,
+    lastSeen: DateTime.now(),
+  );
+  SmartRouter? _smartRouter;
   final WebRtcService _webRtcService = WebRtcService();
+  final CryptoService _cryptoService = CryptoService();
+  final KeychainService _keychainService = KeychainService();
+  late final PairingService _pairingService;
+
+  CryptoKeyPairBundle? _keyBundle;
+  List<Device> _trustedDevices = [];
+  String _adHocPin = '';
 
   final List<SharedFileMetadata> _selectedFiles = [];
   final TextEditingController _textShareController = TextEditingController();
@@ -68,10 +84,12 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   @override
   void initState() {
     super.initState();
+    _pairingService = PairingService(cryptoService: _cryptoService);
+    _adHocPin = _pairingService.generateAdHocPin();
     _initDeviceAndRouter();
   }
 
-  void _initDeviceAndRouter() {
+  Future<void> _initDeviceAndRouter() async {
     DevicePlatform platform = DevicePlatform.web;
     String alias = 'Web Node';
 
@@ -94,17 +112,29 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       }
     }
 
+    final savedAlias = await _keychainService.getSavedAlias();
+    if (savedAlias != null && savedAlias.isNotEmpty) {
+      alias = savedAlias;
+    }
+
+    final deviceId = await _keychainService.getOrCreateDeviceId();
+    _keyBundle = await _keychainService.getOrGenerateIdentityKeys(_cryptoService);
+    _trustedDevices = await _keychainService.getTrustedDevices();
+
     _localDevice = Device(
-      id: 'node_${DateTime.now().millisecondsSinceEpoch}',
+      id: deviceId,
       alias: alias,
       platform: platform,
+      x25519PublicKey: _keyBundle?.x25519PublicKeyBase64,
+      ed25519PublicKey: _keyBundle?.ed25519PublicKeyBase64,
       lastSeen: DateTime.now(),
     );
 
-    _smartRouter = SmartRouter(localDevice: _localDevice);
-    _smartRouter.initialize();
+    final router = SmartRouter(localDevice: _localDevice);
+    await router.initialize();
+    _smartRouter = router;
 
-    _smartRouter.activeSessionsStream.listen((_) {
+    router.activeSessionsStream.listen((_) {
       if (mounted) setState(() {});
     });
 
@@ -126,11 +156,13 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
         );
       }
     });
+
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
-    _smartRouter.dispose();
+    _smartRouter?.dispose();
     _webRtcService.dispose();
     _textShareController.dispose();
     super.dispose();
@@ -166,8 +198,15 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       return;
     }
 
+    if (_smartRouter == null) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Router initializing, please wait...')),
+      );
+      return;
+    }
+
     try {
-      final route = await _smartRouter.sendText(
+      final route = await _smartRouter!.sendText(
         targetDevice: target,
         text: textToSend.isNotEmpty ? textToSend : 'Shared ${_selectedFiles.length} files',
       );
@@ -187,10 +226,200 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     }
   }
 
+  void _showPairDeviceModal() async {
+    if (_keyBundle == null) return;
+
+    final payload = await _pairingService.createSignedPairingPayload(
+      localDevice: _localDevice,
+      keyBundle: _keyBundle!,
+    );
+    final qrData = payload.toBase64String();
+
+    if (!mounted) return;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF1E293B),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (context) {
+        final tokenInputController = TextEditingController();
+
+        return Padding(
+          padding: EdgeInsets.only(
+            left: 24,
+            right: 24,
+            top: 24,
+            bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.grey[700],
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                const Text(
+                  'Pair a Trusted Device',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Scan this QR code from your phone or paste a pairing token',
+                  style: TextStyle(color: Colors.grey, fontSize: 12),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 20),
+                Center(
+                  child: Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: QrImageView(
+                      data: qrData,
+                      version: QrVersions.auto,
+                      size: 180,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  label: const Text('Copy Pairing Token'),
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: qrData));
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Pairing token copied!')),
+                    );
+                  },
+                ),
+                const SizedBox(height: 20),
+                const Divider(),
+                const SizedBox(height: 10),
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Or Enter Peer Pairing Token:',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: tokenInputController,
+                        decoration: const InputDecoration(
+                          hintText: 'Paste base64 pairing token...',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ElevatedButton(
+                      child: const Text('Add'),
+                      onPressed: () async {
+                        final input = tokenInputController.text.trim();
+                        final parsed = PairingPayload.fromBase64String(input);
+                        if (parsed != null) {
+                          final verifiedDevice = await _pairingService.verifyAndExtractDevice(parsed);
+                          if (verifiedDevice != null) {
+                            await _keychainService.addTrustedDevice(verifiedDevice);
+                            final updated = await _keychainService.getTrustedDevices();
+                            setState(() => _trustedDevices = updated);
+                            if (context.mounted) {
+                              Navigator.pop(context);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('Paired with ${verifiedDevice.alias}!')),
+                              );
+                            }
+                            return;
+                          }
+                        }
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Invalid or corrupted pairing token!')),
+                          );
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _verifyFingerprint(Device device) async {
+    if (_keyBundle == null || device.x25519PublicKey == null) return;
+
+    final fingerprint = await _cryptoService.computeFingerprint(
+      _keyBundle!.x25519PublicKeyBase64,
+      device.x25519PublicKey!,
+    );
+
+    if (!mounted) return;
+
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xFF1E293B),
+        title: Text('Safety Number: ${device.alias}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Compare this cryptographic safety number with your peer to guarantee zero man-in-the-middle attacks:',
+              style: TextStyle(color: Colors.grey, fontSize: 13),
+            ),
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0F172A),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Theme.of(context).colorScheme.primary),
+              ),
+              child: Text(
+                fingerprint,
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: 2,
+                  color: Colors.greenAccent,
+                ),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Verified'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDesktop = MediaQuery.of(context).size.width >= 768;
-    _discoveredLanPeers = _smartRouter.nearbyLanDevices;
+    _discoveredLanPeers = _smartRouter?.nearbyLanDevices ?? [];
 
     return Scaffold(
       appBar: AppBar(
@@ -338,7 +567,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 1. Nearby Wi-Fi Radar (LocalSend style zero-config)
+          // 1. Nearby Wi-Fi Radar
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -563,11 +792,25 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
               padding: const EdgeInsets.all(20),
               child: Column(
                 children: [
-                  const Text(
-                    'Receive from Internet (WAN)',
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Text(
+                        'Receive from Internet (WAN)',
+                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        tooltip: 'Generate new PIN',
+                        onPressed: () {
+                          setState(() {
+                            _adHocPin = _pairingService.generateAdHocPin();
+                          });
+                        },
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 4),
                   const Text(
                     'Share this 6-digit PIN with a remote sender on a different network',
                     style: TextStyle(color: Colors.grey, fontSize: 12),
@@ -580,9 +823,9 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(color: Theme.of(context).colorScheme.primary),
                     ),
-                    child: const Text(
-                      '7 4 9 - 2 0 3',
-                      style: TextStyle(
+                    child: Text(
+                      _adHocPin,
+                      style: const TextStyle(
                         fontSize: 28,
                         fontWeight: FontWeight.bold,
                         letterSpacing: 4,
@@ -642,38 +885,109 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
-        const Text(
-          'Trusted Devices Mesh',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-        ),
-        const SizedBox(height: 6),
-        const Text(
-          'Devices paired with permanent E2EE keys. Send files with 1 tap.',
-          style: TextStyle(color: Colors.grey, fontSize: 12),
+        Row(
+          children: [
+            const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Trusted Devices Mesh',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                SizedBox(height: 4),
+                Text(
+                  'Paired with permanent E2EE keys. Send with 1 tap.',
+                  style: TextStyle(color: Colors.grey, fontSize: 12),
+                ),
+              ],
+            ),
+            const Spacer(),
+            ElevatedButton.icon(
+              icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
+              label: const Text('Pair Device'),
+              onPressed: _showPairDeviceModal,
+            ),
+          ],
         ),
         const SizedBox(height: 16),
-        Card(
-          child: ListTile(
-            leading: const Icon(Icons.laptop_mac_rounded),
-            title: const Text('MacBook Air M2'),
-            subtitle: const Text('Online • Same Wi-Fi (LAN Direct)'),
-            trailing: ElevatedButton(
-              onPressed: () {},
-              child: const Text('Send'),
+        if (_trustedDevices.isEmpty)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(32),
+              child: Column(
+                children: [
+                  Icon(Icons.shield_outlined, size: 48, color: Theme.of(context).colorScheme.primary),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'No Trusted Devices Yet',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Pair your phone, laptop, or a friend’s computer to send files without entering codes every time.',
+                    style: TextStyle(color: Colors.grey, fontSize: 12),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 16),
+                  ElevatedButton.icon(
+                    icon: const Icon(Icons.add_link_rounded, size: 16),
+                    label: const Text('Pair Device Now'),
+                    onPressed: _showPairDeviceModal,
+                  ),
+                ],
+              ),
             ),
+          )
+        else
+          ListView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: _trustedDevices.length,
+            itemBuilder: (context, index) {
+              final device = _trustedDevices[index];
+              return Card(
+                margin: const EdgeInsets.only(bottom: 8),
+                child: ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
+                    child: Icon(_getPlatformIcon(device.platform), size: 20),
+                  ),
+                  title: Row(
+                    children: [
+                      Text(device.alias, style: const TextStyle(fontWeight: FontWeight.bold)),
+                      const SizedBox(width: 8),
+                      const Icon(Icons.verified_user_rounded, color: Colors.greenAccent, size: 16),
+                    ],
+                  ),
+                  subtitle: const Text('E2EE Trusted • Ready to receive'),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.fingerprint_rounded, size: 20),
+                        tooltip: 'Verify Safety Number',
+                        onPressed: () => _verifyFingerprint(device),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.delete_outline_rounded, size: 20, color: Colors.redAccent),
+                        tooltip: 'Unpair',
+                        onPressed: () async {
+                          await _keychainService.removeTrustedDevice(device.id);
+                          final updated = await _keychainService.getTrustedDevices();
+                          setState(() => _trustedDevices = updated);
+                        },
+                      ),
+                      const SizedBox(width: 4),
+                      ElevatedButton(
+                        onPressed: () => _sendToDevice(device),
+                        child: const Text('Send'),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
           ),
-        ),
-        Card(
-          child: ListTile(
-            leading: const Icon(Icons.phone_android_rounded),
-            title: const Text('Pixel 8 Pro'),
-            subtitle: const Text('Online • WAN WebRTC (Cellular 5G)'),
-            trailing: ElevatedButton(
-              onPressed: () {},
-              child: const Text('Send'),
-            ),
-          ),
-        ),
       ],
     );
   }
@@ -694,7 +1008,39 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                 title: const Text('Device Alias'),
                 subtitle: Text(_localDevice.alias),
                 trailing: const Icon(Icons.edit, size: 18),
-                onTap: () {},
+                onTap: () async {
+                  final editController = TextEditingController(text: _localDevice.alias);
+                  showDialog(
+                    context: context,
+                    builder: (context) => AlertDialog(
+                      backgroundColor: const Color(0xFF1E293B),
+                      title: const Text('Edit Device Alias'),
+                      content: TextField(
+                        controller: editController,
+                        decoration: const InputDecoration(border: OutlineInputBorder()),
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(context),
+                          child: const Text('Cancel'),
+                        ),
+                        ElevatedButton(
+                          onPressed: () async {
+                            final newName = editController.text.trim();
+                            if (newName.isNotEmpty) {
+                              await _keychainService.saveAlias(newName);
+                              if (context.mounted) {
+                                Navigator.pop(context);
+                                _initDeviceAndRouter();
+                              }
+                            }
+                          },
+                          child: const Text('Save'),
+                        ),
+                      ],
+                    ),
+                  );
+                },
               ),
               const Divider(height: 1),
               SwitchListTile(
@@ -702,6 +1048,18 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                 subtitle: const Text('Automatic zero-config discovery on same Wi-Fi'),
                 value: true,
                 onChanged: (val) {},
+              ),
+              const Divider(height: 1),
+              ListTile(
+                title: const Text('Local Device Identity Fingerprint'),
+                subtitle: Text(
+                  _keyBundle != null
+                      ? 'X25519: ${_keyBundle!.x25519PublicKeyBase64.substring(0, 16)}...'
+                      : 'Generating...',
+                ),
+                trailing: const Chip(
+                  label: Text('E2EE Active', style: TextStyle(color: Colors.greenAccent, fontSize: 11)),
+                ),
               ),
               const Divider(height: 1),
               const ListTile(
