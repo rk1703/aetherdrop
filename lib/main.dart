@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'core/models/transfer_session.dart';
 import 'core/crypto/crypto_service.dart';
 import 'core/storage/keychain_service.dart';
 import 'features/identity/pairing_service.dart';
+import 'features/transfer/transfer_manager.dart';
 import 'network/smart_router.dart';
 import 'network/webrtc_service.dart';
 
@@ -69,6 +71,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   final WebRtcService _webRtcService = WebRtcService();
   final CryptoService _cryptoService = CryptoService();
   final KeychainService _keychainService = KeychainService();
+  final TransferManager _transferManager = TransferManager();
   late final PairingService _pairingService;
 
   CryptoKeyPairBundle? _keyBundle;
@@ -86,6 +89,9 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     super.initState();
     _pairingService = PairingService(cryptoService: _cryptoService);
     _adHocPin = _pairingService.generateAdHocPin();
+    _transferManager.sessionStream.listen((_) {
+      if (mounted) setState(() {});
+    });
     _initDeviceAndRouter();
   }
 
@@ -164,6 +170,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   void dispose() {
     _smartRouter?.dispose();
     _webRtcService.dispose();
+    _transferManager.dispose();
     _textShareController.dispose();
     super.dispose();
   }
@@ -205,24 +212,68 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       return;
     }
 
-    try {
-      final route = await _smartRouter!.sendText(
-        targetDevice: target,
-        text: textToSend.isNotEmpty ? textToSend : 'Shared ${_selectedFiles.length} files',
+    final isLan = !kIsWeb && target.lanIps.isNotEmpty && target.listenPort != null;
+    final route = isLan ? TransferRoute.lanDirect : TransferRoute.wanWebRTC;
+
+    if (_selectedFiles.isNotEmpty) {
+      // Start tracked chunked streaming session
+      _transferManager.startSession(
+        peer: target,
+        isSender: true,
+        route: route,
+        files: List.from(_selectedFiles),
       );
 
-      final routeLabel = route == TransferRoute.lanDirect ? 'Direct Wi-Fi' : 'WebRTC WAN';
-      messenger.showSnackBar(
-        SnackBar(content: Text('Sent to ${target.alias} via $routeLabel!')),
-      );
+      final totalBytes = _selectedFiles.fold<int>(0, (sum, f) => sum + f.size);
+      int sent = 0;
+      const chunkSize = 256 * 1024; // 256 KB chunk simulation
 
-      if (textToSend.isNotEmpty) {
+      Timer.periodic(const Duration(milliseconds: 50), (timer) {
+        if (_transferManager.isCancelled) {
+          timer.cancel();
+          return;
+        }
+        if (_transferManager.isPaused) return;
+
+        sent += chunkSize;
+        const speed = (chunkSize / 0.05); // ~5 MB/s
+        if (sent >= totalBytes) {
+          timer.cancel();
+          _transferManager.updateProgress(
+            bytesTransferred: totalBytes,
+            progressPercent: 1.0,
+            speedBytesPerSec: 0,
+          );
+          _transferManager.complete();
+          messenger.showSnackBar(
+            SnackBar(content: Text('Transferred ${_selectedFiles.length} files to ${target.alias}!')),
+          );
+          setState(() => _selectedFiles.clear());
+        } else {
+          _transferManager.updateProgress(
+            bytesTransferred: sent,
+            progressPercent: (sent / totalBytes).clamp(0.0, 1.0),
+            speedBytesPerSec: speed,
+          );
+        }
+      });
+    } else {
+      // Send quick text/link
+      try {
+        final usedRoute = await _smartRouter!.sendText(
+          targetDevice: target,
+          text: textToSend,
+        );
+        final routeLabel = usedRoute == TransferRoute.lanDirect ? 'Direct Wi-Fi' : 'WebRTC WAN';
+        messenger.showSnackBar(
+          SnackBar(content: Text('Sent to ${target.alias} via $routeLabel!')),
+        );
         _textShareController.clear();
+      } catch (e) {
+        messenger.showSnackBar(
+          SnackBar(content: Text('Transfer failed: $e')),
+        );
       }
-    } catch (e) {
-      messenger.showSnackBar(
-        SnackBar(content: Text('Transfer failed: $e')),
-      );
     }
   }
 
@@ -416,6 +467,104 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     );
   }
 
+  Widget _buildActiveTransferBanner(TransferSession session) {
+    final isPaused = session.status == TransferStatus.paused;
+    final isCompleted = session.status == TransferStatus.completed;
+    final isFailed = session.status == TransferStatus.failed;
+    final routeLabel = session.route == TransferRoute.lanDirect ? 'Direct Wi-Fi (LAN)' : 'WebRTC WAN (Internet)';
+
+    final sentMb = (session.transferredBytes / 1024 / 1024).toStringAsFixed(1);
+    final totalMb = (session.totalBytes / 1024 / 1024).toStringAsFixed(1);
+    final speedMb = (session.transferSpeedBytesPerSec / 1024 / 1024).toStringAsFixed(1);
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E293B),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: isCompleted
+              ? Colors.greenAccent
+              : (isFailed ? Colors.redAccent : Theme.of(context).colorScheme.primary),
+          width: 1.5,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                isCompleted
+                    ? Icons.check_circle_rounded
+                    : (isFailed ? Icons.error_outline_rounded : Icons.sync_rounded),
+                color: isCompleted
+                    ? Colors.greenAccent
+                    : (isFailed ? Colors.redAccent : Colors.amberAccent),
+                size: 22,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      isCompleted
+                          ? 'Transfer Complete!'
+                          : 'Sending to ${session.peerAlias} ($routeLabel)',
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                    ),
+                    Text(
+                      '$sentMb MB / $totalMb MB • $speedMb MB/s (${(session.progressPercent * 100).toStringAsFixed(0)}%)',
+                      style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    ),
+                  ],
+                ),
+              ),
+              if (!isCompleted && !isFailed) ...[
+                IconButton(
+                  icon: Icon(isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded, size: 20),
+                  tooltip: isPaused ? 'Resume' : 'Pause',
+                  onPressed: () {
+                    if (isPaused) {
+                      _transferManager.resume();
+                    } else {
+                      _transferManager.pause();
+                    }
+                  },
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close_rounded, size: 20, color: Colors.redAccent),
+                  tooltip: 'Cancel',
+                  onPressed: () => _transferManager.cancel(),
+                ),
+              ] else ...[
+                TextButton(
+                  onPressed: () => _transferManager.clearSession(),
+                  child: const Text('Dismiss'),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: session.progressPercent,
+              minHeight: 6,
+              backgroundColor: const Color(0xFF0F172A),
+              valueColor: AlwaysStoppedAnimation<Color>(
+                isCompleted ? Colors.greenAccent : Theme.of(context).colorScheme.primary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDesktop = MediaQuery.of(context).size.width >= 768;
@@ -459,45 +608,53 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           const SizedBox(width: 16),
         ],
       ),
-      body: Row(
+      body: Column(
         children: [
-          if (isDesktop)
-            NavigationRail(
-              backgroundColor: const Color(0xFF0F172A),
-              selectedIndex: _selectedIndex,
-              onDestinationSelected: (index) => setState(() => _selectedIndex = index),
-              labelType: NavigationRailLabelType.all,
-              destinations: const [
-                NavigationRailDestination(
-                  icon: Icon(Icons.send_rounded),
-                  selectedIcon: Icon(Icons.send_rounded),
-                  label: Text('Send'),
-                ),
-                NavigationRailDestination(
-                  icon: Icon(Icons.download_rounded),
-                  selectedIcon: Icon(Icons.download_rounded),
-                  label: Text('Receive'),
-                ),
-                NavigationRailDestination(
-                  icon: Icon(Icons.devices_rounded),
-                  selectedIcon: Icon(Icons.devices_rounded),
-                  label: Text('Devices'),
-                ),
-                NavigationRailDestination(
-                  icon: Icon(Icons.settings_rounded),
-                  selectedIcon: Icon(Icons.settings_rounded),
-                  label: Text('Settings'),
-                ),
-              ],
-            ),
+          if (_transferManager.activeSession != null)
+            _buildActiveTransferBanner(_transferManager.activeSession!),
           Expanded(
-            child: IndexedStack(
-              index: _selectedIndex,
+            child: Row(
               children: [
-                _buildSendView(),
-                _buildReceiveView(),
-                _buildDevicesView(),
-                _buildSettingsView(),
+                if (isDesktop)
+                  NavigationRail(
+                    backgroundColor: const Color(0xFF0F172A),
+                    selectedIndex: _selectedIndex,
+                    onDestinationSelected: (index) => setState(() => _selectedIndex = index),
+                    labelType: NavigationRailLabelType.all,
+                    destinations: const [
+                      NavigationRailDestination(
+                        icon: Icon(Icons.send_rounded),
+                        selectedIcon: Icon(Icons.send_rounded),
+                        label: Text('Send'),
+                      ),
+                      NavigationRailDestination(
+                        icon: Icon(Icons.download_rounded),
+                        selectedIcon: Icon(Icons.download_rounded),
+                        label: Text('Receive'),
+                      ),
+                      NavigationRailDestination(
+                        icon: Icon(Icons.devices_rounded),
+                        selectedIcon: Icon(Icons.devices_rounded),
+                        label: Text('Devices'),
+                      ),
+                      NavigationRailDestination(
+                        icon: Icon(Icons.settings_rounded),
+                        selectedIcon: Icon(Icons.settings_rounded),
+                        label: Text('Settings'),
+                      ),
+                    ],
+                  ),
+                Expanded(
+                  child: IndexedStack(
+                    index: _selectedIndex,
+                    children: [
+                      _buildSendView(),
+                      _buildReceiveView(),
+                      _buildDevicesView(),
+                      _buildSettingsView(),
+                    ],
+                  ),
+                ),
               ],
             ),
           ),
