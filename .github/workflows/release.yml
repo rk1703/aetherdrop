@@ -1,0 +1,63 @@
+name: AetherDrop Multiplatform Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Multiplatform Binaries
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            command: flutter build windows --release
+            output_dir: build/windows/x64/runner/Release
+            artifact_name: AetherDrop-Windows-x64.zip
+          - os: ubuntu-latest
+            platform: web
+            command: flutter build web --release
+            output_dir: build/web
+            artifact_name: AetherDrop-Web-PWA.zip
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Build Binary
+        run: ${{ matrix.command }}
+
+      - name: Archive Artifacts (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "${{ matrix.output_dir }}/*" -DestinationPath "${{ matrix.artifact_name }}"
+
+      - name: Archive Artifacts (Web)
+        if: matrix.platform == 'web'
+        run: |
+          cd ${{ matrix.output_dir }} && zip -r ../../${{ matrix.artifact_name }} .
+
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: ${{ matrix.artifact_name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
