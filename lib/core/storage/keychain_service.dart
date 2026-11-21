@@ -1,6 +1,7 @@
 import 'dart:convert';
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/models/device.dart';
 import '../crypto/crypto_service.dart';
 
@@ -15,30 +16,60 @@ class KeychainService {
   static const String _keyEd25519Public = 'aether_ed25519_public';
   static const String _keyTrustedDevices = 'aether_trusted_devices';
 
+  Future<String?> _readSecure(String key) async {
+    try {
+      if (!kIsWeb) {
+        final val = await _storage.read(key: key);
+        if (val != null) return val;
+      }
+    } catch (_) {
+      // Fallback to SharedPreferences if secure storage fails
+    }
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(key);
+  }
+
+  Future<void> _writeSecure(String key, String value) async {
+    try {
+      if (!kIsWeb) {
+        await _storage.write(key: key, value: value);
+        return;
+      }
+    } catch (_) {
+      // Fallback
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(key, value);
+  }
+
   /// Load or initialize local persistent cryptographic identity
   Future<CryptoKeyPairBundle> getOrGenerateIdentityKeys(CryptoService cryptoService) async {
-    final storedX25519Priv = await _storage.read(key: _keyX25519Private);
-    final storedEd25519Priv = await _storage.read(key: _keyEd25519Private);
-    final storedX25519Pub = await _storage.read(key: _keyX25519Public);
-    final storedEd25519Pub = await _storage.read(key: _keyEd25519Public);
+    final storedX25519Priv = await _readSecure(_keyX25519Private);
+    final storedEd25519Priv = await _readSecure(_keyEd25519Private);
+    final storedX25519Pub = await _readSecure(_keyX25519Public);
+    final storedEd25519Pub = await _readSecure(_keyEd25519Public);
 
     if (storedX25519Priv != null &&
         storedEd25519Priv != null &&
         storedX25519Pub != null &&
         storedEd25519Pub != null) {
-      final x25519Key = await cryptoService.restoreX25519KeyPair(
-        Uint8List.fromList(base64Decode(storedX25519Priv)),
-      );
-      final ed25519Key = await cryptoService.restoreEd25519KeyPair(
-        Uint8List.fromList(base64Decode(storedEd25519Priv)),
-      );
+      try {
+        final x25519Key = await cryptoService.restoreX25519KeyPair(
+          Uint8List.fromList(base64Decode(storedX25519Priv)),
+        );
+        final ed25519Key = await cryptoService.restoreEd25519KeyPair(
+          Uint8List.fromList(base64Decode(storedEd25519Priv)),
+        );
 
-      return CryptoKeyPairBundle(
-        x25519KeyPair: x25519Key,
-        ed25519KeyPair: ed25519Key,
-        x25519PublicKeyBase64: storedX25519Pub,
-        ed25519PublicKeyBase64: storedEd25519Pub,
-      );
+        return CryptoKeyPairBundle(
+          x25519KeyPair: x25519Key,
+          ed25519KeyPair: ed25519Key,
+          x25519PublicKeyBase64: storedX25519Pub,
+          ed25519PublicKeyBase64: storedEd25519Pub,
+        );
+      } catch (_) {
+        // Corrupted keys, regenerate below
+      }
     }
 
     // Generate new keypairs
@@ -46,36 +77,36 @@ class KeychainService {
     final x25519Seed = await newBundle.x25519KeyPair.extractPrivateKeyBytes();
     final ed25519Seed = await newBundle.ed25519KeyPair.extractPrivateKeyBytes();
 
-    await _storage.write(key: _keyX25519Private, value: base64Encode(x25519Seed));
-    await _storage.write(key: _keyX25519Public, value: newBundle.x25519PublicKeyBase64);
-    await _storage.write(key: _keyEd25519Private, value: base64Encode(ed25519Seed));
-    await _storage.write(key: _keyEd25519Public, value: newBundle.ed25519PublicKeyBase64);
+    await _writeSecure(_keyX25519Private, base64Encode(x25519Seed));
+    await _writeSecure(_keyX25519Public, newBundle.x25519PublicKeyBase64);
+    await _writeSecure(_keyEd25519Private, base64Encode(ed25519Seed));
+    await _writeSecure(_keyEd25519Public, newBundle.ed25519PublicKeyBase64);
 
     return newBundle;
   }
 
   /// Get or create persistent device ID
   Future<String> getOrCreateDeviceId() async {
-    var deviceId = await _storage.read(key: _keyDeviceId);
+    var deviceId = await _readSecure(_keyDeviceId);
     if (deviceId == null) {
       deviceId = 'aether_${DateTime.now().millisecondsSinceEpoch}';
-      await _storage.write(key: _keyDeviceId, value: deviceId);
+      await _writeSecure(_keyDeviceId, deviceId);
     }
     return deviceId;
   }
 
   /// Get or set custom device alias
   Future<String?> getSavedAlias() async {
-    return _storage.read(key: _keyDeviceAlias);
+    return _readSecure(_keyDeviceAlias);
   }
 
   Future<void> saveAlias(String alias) async {
-    await _storage.write(key: _keyDeviceAlias, value: alias);
+    await _writeSecure(_keyDeviceAlias, alias);
   }
 
   /// Retrieve list of trusted devices
   Future<List<Device>> getTrustedDevices() async {
-    final jsonStr = await _storage.read(key: _keyTrustedDevices);
+    final jsonStr = await _readSecure(_keyTrustedDevices);
     if (jsonStr == null || jsonStr.isEmpty) return [];
 
     try {
@@ -93,7 +124,7 @@ class KeychainService {
     devices.add(device);
 
     final encoded = jsonEncode(devices.map((d) => d.toJson()).toList());
-    await _storage.write(key: _keyTrustedDevices, value: encoded);
+    await _writeSecure(_keyTrustedDevices, encoded);
   }
 
   /// Remove device from trusted keychain
@@ -102,7 +133,7 @@ class KeychainService {
     devices.removeWhere((d) => d.id == deviceId);
 
     final encoded = jsonEncode(devices.map((d) => d.toJson()).toList());
-    await _storage.write(key: _keyTrustedDevices, value: encoded);
+    await _writeSecure(_keyTrustedDevices, encoded);
   }
 
   /// Check if a device ID is in the trusted keychain

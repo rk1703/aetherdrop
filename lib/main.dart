@@ -96,72 +96,78 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   }
 
   Future<void> _initDeviceAndRouter() async {
-    DevicePlatform platform = DevicePlatform.web;
-    String alias = 'Web Node';
+    try {
+      DevicePlatform platform = DevicePlatform.web;
+      String alias = 'Web Node';
 
-    if (!kIsWeb) {
-      if (Platform.isWindows) {
-        platform = DevicePlatform.windows;
-        alias = 'Windows PC (${Platform.localHostname})';
-      } else if (Platform.isMacOS) {
-        platform = DevicePlatform.macos;
-        alias = 'Mac (${Platform.localHostname})';
-      } else if (Platform.isAndroid) {
-        platform = DevicePlatform.android;
-        alias = 'Android Phone';
-      } else if (Platform.isIOS) {
-        platform = DevicePlatform.ios;
-        alias = 'iPhone';
-      } else if (Platform.isLinux) {
-        platform = DevicePlatform.linux;
-        alias = 'Linux (${Platform.localHostname})';
+      if (!kIsWeb) {
+        try {
+          if (Platform.isWindows) {
+            platform = DevicePlatform.windows;
+            alias = 'Windows PC (${Platform.localHostname})';
+          } else if (Platform.isMacOS) {
+            platform = DevicePlatform.macos;
+            alias = 'Mac (${Platform.localHostname})';
+          } else if (Platform.isAndroid) {
+            platform = DevicePlatform.android;
+            alias = 'Android Phone';
+          } else if (Platform.isIOS) {
+            platform = DevicePlatform.ios;
+            alias = 'iPhone';
+          } else if (Platform.isLinux) {
+            platform = DevicePlatform.linux;
+            alias = 'Linux (${Platform.localHostname})';
+          }
+        } catch (_) {}
       }
-    }
 
-    final savedAlias = await _keychainService.getSavedAlias();
-    if (savedAlias != null && savedAlias.isNotEmpty) {
-      alias = savedAlias;
-    }
+      final savedAlias = await _keychainService.getSavedAlias();
+      if (savedAlias != null && savedAlias.isNotEmpty) {
+        alias = savedAlias;
+      }
 
-    final deviceId = await _keychainService.getOrCreateDeviceId();
-    _keyBundle = await _keychainService.getOrGenerateIdentityKeys(_cryptoService);
-    _trustedDevices = await _keychainService.getTrustedDevices();
+      final deviceId = await _keychainService.getOrCreateDeviceId();
+      _keyBundle = await _keychainService.getOrGenerateIdentityKeys(_cryptoService);
+      _trustedDevices = await _keychainService.getTrustedDevices();
 
-    _localDevice = Device(
-      id: deviceId,
-      alias: alias,
-      platform: platform,
-      x25519PublicKey: _keyBundle?.x25519PublicKeyBase64,
-      ed25519PublicKey: _keyBundle?.ed25519PublicKeyBase64,
-      lastSeen: DateTime.now(),
-    );
+      _localDevice = Device(
+        id: deviceId,
+        alias: alias,
+        platform: platform,
+        x25519PublicKey: _keyBundle?.x25519PublicKeyBase64,
+        ed25519PublicKey: _keyBundle?.ed25519PublicKeyBase64,
+        lastSeen: DateTime.now(),
+      );
 
-    final router = SmartRouter(localDevice: _localDevice);
-    await router.initialize();
-    _smartRouter = router;
+      final router = SmartRouter(localDevice: _localDevice);
+      await router.initialize();
+      _smartRouter = router;
 
-    router.activeSessionsStream.listen((_) {
-      if (mounted) setState(() {});
-    });
+      router.activeSessionsStream.listen((_) {
+        if (mounted) setState(() {});
+      });
 
-    _webRtcService.connectionStateStream.listen((state) {
-      if (mounted) setState(() => _rtcState = state);
-    });
+      _webRtcService.connectionStateStream.listen((state) {
+        if (mounted) setState(() => _rtcState = state);
+      });
 
-    _webRtcService.receivedTextStream.listen((text) {
-      if (mounted) {
-        setState(() => _receivedMessages.insert(0, text));
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Received: $text'),
-            action: SnackBarAction(
-              label: 'Copy',
-              onPressed: () => Clipboard.setData(ClipboardData(text: text)),
+      _webRtcService.receivedTextStream.listen((text) {
+        if (mounted) {
+          setState(() => _receivedMessages.insert(0, text));
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Received: $text'),
+              action: SnackBarAction(
+                label: 'Copy',
+                onPressed: () => Clipboard.setData(ClipboardData(text: text)),
+              ),
             ),
-          ),
-        );
-      }
-    });
+          );
+        }
+      });
+    } catch (e, stack) {
+      debugPrint('[InitDeviceError] $e\n$stack');
+    }
 
     if (mounted) setState(() {});
   }
