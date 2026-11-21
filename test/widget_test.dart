@@ -5,6 +5,6 @@ void main() {
   testWidgets('AetherDrop smoke test', (WidgetTester tester) async {
     await tester.pumpWidget(const AetherDropApp());
     expect(find.text('AetherDrop'), findsOneWidget);
-    expect(find.text('Universal P2P Mesh'), findsOneWidget);
+    expect(find.byType(AetherDropHomeScreen), findsOneWidget);
   });
 }

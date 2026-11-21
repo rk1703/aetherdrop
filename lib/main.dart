@@ -1,7 +1,12 @@
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
+import 'core/models/device.dart';
 import 'core/models/file_metadata.dart';
+import 'core/models/transfer_session.dart';
+import 'network/smart_router.dart';
 import 'network/webrtc_service.dart';
 
 void main() {
@@ -49,25 +54,67 @@ class AetherDropHomeScreen extends StatefulWidget {
 
 class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   int _selectedIndex = 0;
-  final WebRtcService _webRtcService = WebRtcService();
   
+  late final Device _localDevice;
+  late final SmartRouter _smartRouter;
+  final WebRtcService _webRtcService = WebRtcService();
+
   final List<SharedFileMetadata> _selectedFiles = [];
   final TextEditingController _textShareController = TextEditingController();
   final List<String> _receivedMessages = [];
   WebRtcConnectionState _rtcState = WebRtcConnectionState.disconnected;
+  List<Device> _discoveredLanPeers = [];
 
   @override
   void initState() {
     super.initState();
+    _initDeviceAndRouter();
+  }
+
+  void _initDeviceAndRouter() {
+    DevicePlatform platform = DevicePlatform.web;
+    String alias = 'Web Node';
+
+    if (!kIsWeb) {
+      if (Platform.isWindows) {
+        platform = DevicePlatform.windows;
+        alias = 'Windows PC (${Platform.localHostname})';
+      } else if (Platform.isMacOS) {
+        platform = DevicePlatform.macos;
+        alias = 'Mac (${Platform.localHostname})';
+      } else if (Platform.isAndroid) {
+        platform = DevicePlatform.android;
+        alias = 'Android Phone';
+      } else if (Platform.isIOS) {
+        platform = DevicePlatform.ios;
+        alias = 'iPhone';
+      } else if (Platform.isLinux) {
+        platform = DevicePlatform.linux;
+        alias = 'Linux (${Platform.localHostname})';
+      }
+    }
+
+    _localDevice = Device(
+      id: 'node_${DateTime.now().millisecondsSinceEpoch}',
+      alias: alias,
+      platform: platform,
+      lastSeen: DateTime.now(),
+    );
+
+    _smartRouter = SmartRouter(localDevice: _localDevice);
+    _smartRouter.initialize();
+
+    _smartRouter.activeSessionsStream.listen((_) {
+      if (mounted) setState(() {});
+    });
+
     _webRtcService.connectionStateStream.listen((state) {
       if (mounted) setState(() => _rtcState = state);
     });
 
     _webRtcService.receivedTextStream.listen((text) {
       if (mounted) {
-        setState(() {
-          _receivedMessages.insert(0, text);
-        });
+        setState(() => _receivedMessages.insert(0, text));
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Received: $text'),
@@ -83,6 +130,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
 
   @override
   void dispose() {
+    _smartRouter.dispose();
     _webRtcService.dispose();
     _textShareController.dispose();
     super.dispose();
@@ -107,9 +155,42 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     }
   }
 
+  Future<void> _sendToDevice(Device target) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final textToSend = _textShareController.text.trim();
+
+    if (_selectedFiles.isEmpty && textToSend.isEmpty) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Select files or enter text to send!')),
+      );
+      return;
+    }
+
+    try {
+      final route = await _smartRouter.sendText(
+        targetDevice: target,
+        text: textToSend.isNotEmpty ? textToSend : 'Shared ${_selectedFiles.length} files',
+      );
+
+      final routeLabel = route == TransferRoute.lanDirect ? 'Direct Wi-Fi' : 'WebRTC WAN';
+      messenger.showSnackBar(
+        SnackBar(content: Text('Sent to ${target.alias} via $routeLabel!')),
+      );
+
+      if (textToSend.isNotEmpty) {
+        _textShareController.clear();
+      }
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('Transfer failed: $e')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDesktop = MediaQuery.of(context).size.width >= 768;
+    _discoveredLanPeers = _smartRouter.nearbyLanDevices;
 
     return Scaffold(
       appBar: AppBar(
@@ -129,16 +210,16 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
               ),
             ),
             const SizedBox(width: 12),
-            const Column(
+            Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
+                const Text(
                   'AetherDrop',
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                 ),
                 Text(
-                  'Universal P2P Mesh',
-                  style: TextStyle(fontSize: 11, color: Colors.grey),
+                  _localDevice.alias,
+                  style: const TextStyle(fontSize: 11, color: Colors.grey),
                 ),
               ],
             ),
@@ -214,19 +295,19 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     switch (_rtcState) {
       case WebRtcConnectionState.connected:
         color = Colors.greenAccent;
-        label = 'P2P Connected';
+        label = 'P2P Active';
         break;
       case WebRtcConnectionState.connecting:
         color = Colors.amberAccent;
-        label = 'Connecting...';
+        label = 'Handshaking...';
         break;
       case WebRtcConnectionState.failed:
         color = Colors.redAccent;
-        label = 'Route Disconnected';
+        label = 'Offline';
         break;
       case WebRtcConnectionState.disconnected:
-        color = Colors.grey;
-        label = 'Radar Ready';
+        color = Colors.blueAccent;
+        label = 'Wi-Fi Radar Online';
         break;
     }
 
@@ -257,13 +338,89 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Drag and Drop Zone
+          // 1. Nearby Wi-Fi Radar (LocalSend style zero-config)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.radar_rounded, color: Colors.blueAccent, size: 20),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Nearby Devices on Same Wi-Fi (LAN Direct)',
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Chip(
+                        label: Text(
+                          '${_discoveredLanPeers.length} Found',
+                          style: const TextStyle(fontSize: 11, color: Colors.greenAccent),
+                        ),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (_discoveredLanPeers.isEmpty)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(vertical: 20),
+                      child: const Column(
+                        children: [
+                          CircularProgressIndicator(strokeWidth: 2),
+                          SizedBox(height: 12),
+                          Text(
+                            'Scanning local network via mDNS & UDP beacon...',
+                            style: TextStyle(color: Colors.grey, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    ListView.builder(
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      itemCount: _discoveredLanPeers.length,
+                      itemBuilder: (context, index) {
+                        final peer = _discoveredLanPeers[index];
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: CircleAvatar(
+                            backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
+                            child: Icon(_getPlatformIcon(peer.platform), size: 20),
+                          ),
+                          title: Text(peer.alias, style: const TextStyle(fontWeight: FontWeight.bold)),
+                          subtitle: Text(
+                            '${peer.lanIps.join(", ")} • 100+ MB/s Direct',
+                            style: const TextStyle(color: Colors.greenAccent, fontSize: 11),
+                          ),
+                          trailing: ElevatedButton.icon(
+                            icon: const Icon(Icons.send_rounded, size: 14),
+                            label: const Text('Send'),
+                            onPressed: () => _sendToDevice(peer),
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+
+          // 2. Drag and Drop Zone
           InkWell(
             onTap: _pickFiles,
             borderRadius: BorderRadius.circular(16),
             child: Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
+              padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 20),
               decoration: BoxDecoration(
                 color: const Color(0xFF1E293B),
                 borderRadius: BorderRadius.circular(16),
@@ -277,7 +434,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                 children: [
                   Icon(
                     Icons.cloud_upload_outlined,
-                    size: 48,
+                    size: 44,
                     color: Theme.of(context).colorScheme.primary,
                   ),
                   const SizedBox(height: 12),
@@ -287,14 +444,14 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    'Any format, unlimited size • Direct P2P Stream',
+                    'Unlimited size • Fast LAN HTTP/2 or WebRTC WAN',
                     style: TextStyle(fontSize: 12, color: Colors.grey),
                   ),
                 ],
               ),
             ),
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 20),
 
           // Selected Files List
           if (_selectedFiles.isNotEmpty) ...[
@@ -389,19 +546,30 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Ad-hoc 6-digit PIN Card
+          // Local Wi-Fi Receiver Banner
+          const Card(
+            child: ListTile(
+              leading: Icon(Icons.wifi_tethering_rounded, color: Colors.greenAccent),
+              title: Text('Local Wi-Fi Server Active'),
+              subtitle: Text('Port 53317 • Ready to receive from any nearby device'),
+              trailing: Chip(label: Text('LAN Ready', style: TextStyle(color: Colors.greenAccent, fontSize: 11))),
+            ),
+          ),
+          const SizedBox(height: 20),
+
+          // Ad-hoc 6-digit PIN Card (For Internet/WAN transfers)
           Card(
             child: Padding(
               padding: const EdgeInsets.all(20),
               child: Column(
                 children: [
                   const Text(
-                    'Receive via Instant Room Code',
+                    'Receive from Internet (WAN)',
                     style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'Share this ephemeral 6-digit PIN with a remote sender',
+                    'Share this 6-digit PIN with a remote sender on a different network',
                     style: TextStyle(color: Colors.grey, fontSize: 12),
                   ),
                   const SizedBox(height: 16),
@@ -524,14 +692,14 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
             children: [
               ListTile(
                 title: const Text('Device Alias'),
-                subtitle: const Text('Windows Workstation (Aether-Node)'),
+                subtitle: Text(_localDevice.alias),
                 trailing: const Icon(Icons.edit, size: 18),
                 onTap: () {},
               ),
               const Divider(height: 1),
               SwitchListTile(
-                title: const Text('Local Network Discovery (mDNS)'),
-                subtitle: const Text('Enable automatic high-speed Wi-Fi discovery'),
+                title: const Text('Local Network Discovery (mDNS & Beacon)'),
+                subtitle: const Text('Automatic zero-config discovery on same Wi-Fi'),
                 value: true,
                 onChanged: (val) {},
               ),
@@ -548,5 +716,24 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
         ),
       ],
     );
+  }
+
+  IconData _getPlatformIcon(DevicePlatform platform) {
+    switch (platform) {
+      case DevicePlatform.windows:
+        return Icons.desktop_windows_rounded;
+      case DevicePlatform.macos:
+        return Icons.laptop_mac_rounded;
+      case DevicePlatform.linux:
+        return Icons.terminal_rounded;
+      case DevicePlatform.android:
+        return Icons.phone_android_rounded;
+      case DevicePlatform.ios:
+        return Icons.phone_iphone_rounded;
+      case DevicePlatform.web:
+        return Icons.language_rounded;
+      case DevicePlatform.unknown:
+        return Icons.devices_other_rounded;
+    }
   }
 }
