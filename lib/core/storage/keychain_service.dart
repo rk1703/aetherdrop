@@ -1,13 +1,10 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/models/device.dart';
 import '../crypto/crypto_service.dart';
 
 class KeychainService {
-  final FlutterSecureStorage _storage = const FlutterSecureStorage();
-
   static const String _keyDeviceId = 'aether_device_id';
   static const String _keyDeviceAlias = 'aether_device_alias';
   static const String _keyX25519Private = 'aether_x25519_private';
@@ -18,28 +15,21 @@ class KeychainService {
 
   Future<String?> _readSecure(String key) async {
     try {
-      if (!kIsWeb) {
-        final val = await _storage.read(key: key);
-        if (val != null) return val;
-      }
-    } catch (_) {
-      // Fallback to SharedPreferences if secure storage fails
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(key);
+    } catch (e) {
+      debugPrint('KeychainService read error: $e');
+      return null;
     }
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(key);
   }
 
   Future<void> _writeSecure(String key, String value) async {
     try {
-      if (!kIsWeb) {
-        await _storage.write(key: key, value: value);
-        return;
-      }
-    } catch (_) {
-      // Fallback
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(key, value);
+    } catch (e) {
+      debugPrint('KeychainService write error: $e');
     }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(key, value);
   }
 
   /// Load or initialize local persistent cryptographic identity
