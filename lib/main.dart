@@ -1,0 +1,552 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:file_picker/file_picker.dart';
+import 'core/models/file_metadata.dart';
+import 'network/webrtc_service.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const AetherDropApp());
+}
+
+class AetherDropApp extends StatelessWidget {
+  const AetherDropApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'AetherDrop',
+      debugShowCheckedModeBanner: false,
+      themeMode: ThemeMode.dark,
+      darkTheme: ThemeData(
+        useMaterial3: true,
+        brightness: Brightness.dark,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF6366F1), // Celestial Indigo
+          brightness: Brightness.dark,
+        ),
+        scaffoldBackgroundColor: const Color(0xFF0F172A), // Deep Slate
+        cardTheme: CardThemeData(
+          color: const Color(0xFF1E293B),
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: const BorderSide(color: Color(0xFF334155), width: 1),
+          ),
+        ),
+      ),
+      home: const AetherDropHomeScreen(),
+    );
+  }
+}
+
+class AetherDropHomeScreen extends StatefulWidget {
+  const AetherDropHomeScreen({super.key});
+
+  @override
+  State<AetherDropHomeScreen> createState() => _AetherDropHomeScreenState();
+}
+
+class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
+  int _selectedIndex = 0;
+  final WebRtcService _webRtcService = WebRtcService();
+  
+  final List<SharedFileMetadata> _selectedFiles = [];
+  final TextEditingController _textShareController = TextEditingController();
+  final List<String> _receivedMessages = [];
+  WebRtcConnectionState _rtcState = WebRtcConnectionState.disconnected;
+
+  @override
+  void initState() {
+    super.initState();
+    _webRtcService.connectionStateStream.listen((state) {
+      if (mounted) setState(() => _rtcState = state);
+    });
+
+    _webRtcService.receivedTextStream.listen((text) {
+      if (mounted) {
+        setState(() {
+          _receivedMessages.insert(0, text);
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Received: $text'),
+            action: SnackBarAction(
+              label: 'Copy',
+              onPressed: () => Clipboard.setData(ClipboardData(text: text)),
+            ),
+          ),
+        );
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _webRtcService.dispose();
+    _textShareController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickFiles() async {
+    final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+    if (result != null && result.files.isNotEmpty) {
+      setState(() {
+        for (var f in result.files) {
+          _selectedFiles.add(
+            SharedFileMetadata(
+              id: DateTime.now().microsecondsSinceEpoch.toString(),
+              name: f.name,
+              size: f.size,
+              mimeType: f.extension ?? 'application/octet-stream',
+              localPath: f.path,
+            ),
+          );
+        }
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDesktop = MediaQuery.of(context).size.width >= 768;
+
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0F172A),
+        title: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(
+                Icons.cyclone_rounded,
+                color: Theme.of(context).colorScheme.primary,
+                size: 24,
+              ),
+            ),
+            const SizedBox(width: 12),
+            const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'AetherDrop',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                ),
+                Text(
+                  'Universal P2P Mesh',
+                  style: TextStyle(fontSize: 11, color: Colors.grey),
+                ),
+              ],
+            ),
+          ],
+        ),
+        actions: [
+          _buildConnectionBadge(),
+          const SizedBox(width: 16),
+        ],
+      ),
+      body: Row(
+        children: [
+          if (isDesktop)
+            NavigationRail(
+              backgroundColor: const Color(0xFF0F172A),
+              selectedIndex: _selectedIndex,
+              onDestinationSelected: (index) => setState(() => _selectedIndex = index),
+              labelType: NavigationRailLabelType.all,
+              destinations: const [
+                NavigationRailDestination(
+                  icon: Icon(Icons.send_rounded),
+                  selectedIcon: Icon(Icons.send_rounded),
+                  label: Text('Send'),
+                ),
+                NavigationRailDestination(
+                  icon: Icon(Icons.download_rounded),
+                  selectedIcon: Icon(Icons.download_rounded),
+                  label: Text('Receive'),
+                ),
+                NavigationRailDestination(
+                  icon: Icon(Icons.devices_rounded),
+                  selectedIcon: Icon(Icons.devices_rounded),
+                  label: Text('Devices'),
+                ),
+                NavigationRailDestination(
+                  icon: Icon(Icons.settings_rounded),
+                  selectedIcon: Icon(Icons.settings_rounded),
+                  label: Text('Settings'),
+                ),
+              ],
+            ),
+          Expanded(
+            child: IndexedStack(
+              index: _selectedIndex,
+              children: [
+                _buildSendView(),
+                _buildReceiveView(),
+                _buildDevicesView(),
+                _buildSettingsView(),
+              ],
+            ),
+          ),
+        ],
+      ),
+      bottomNavigationBar: isDesktop
+          ? null
+          : NavigationBar(
+              selectedIndex: _selectedIndex,
+              onDestinationSelected: (index) => setState(() => _selectedIndex = index),
+              destinations: const [
+                NavigationDestination(icon: Icon(Icons.send_rounded), label: 'Send'),
+                NavigationDestination(icon: Icon(Icons.download_rounded), label: 'Receive'),
+                NavigationDestination(icon: Icon(Icons.devices_rounded), label: 'Devices'),
+                NavigationDestination(icon: Icon(Icons.settings_rounded), label: 'Settings'),
+              ],
+            ),
+    );
+  }
+
+  Widget _buildConnectionBadge() {
+    Color color;
+    String label;
+    switch (_rtcState) {
+      case WebRtcConnectionState.connected:
+        color = Colors.greenAccent;
+        label = 'P2P Connected';
+        break;
+      case WebRtcConnectionState.connecting:
+        color = Colors.amberAccent;
+        label = 'Connecting...';
+        break;
+      case WebRtcConnectionState.failed:
+        color = Colors.redAccent;
+        label = 'Route Disconnected';
+        break;
+      case WebRtcConnectionState.disconnected:
+        color = Colors.grey;
+        label = 'Radar Ready';
+        break;
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          CircleAvatar(radius: 4, backgroundColor: color),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSendView() {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Drag and Drop Zone
+          InkWell(
+            onTap: _pickFiles,
+            borderRadius: BorderRadius.circular(16),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1E293B),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.4),
+                  width: 2,
+                  style: BorderStyle.solid,
+                ),
+              ),
+              child: Column(
+                children: [
+                  Icon(
+                    Icons.cloud_upload_outlined,
+                    size: 48,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Drop files here or tap to select',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Any format, unlimited size • Direct P2P Stream',
+                    style: TextStyle(fontSize: 12, color: Colors.grey),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+
+          // Selected Files List
+          if (_selectedFiles.isNotEmpty) ...[
+            Text(
+              'Selected Files (${_selectedFiles.length})',
+              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+            ),
+            const SizedBox(height: 8),
+            ListView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: _selectedFiles.length,
+              itemBuilder: (context, index) {
+                final file = _selectedFiles[index];
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: ListTile(
+                    leading: const Icon(Icons.insert_drive_file_outlined),
+                    title: Text(file.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text('${(file.size / 1024 / 1024).toStringAsFixed(2)} MB'),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.close, size: 18),
+                      onPressed: () => setState(() => _selectedFiles.removeAt(index)),
+                    ),
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 16),
+          ],
+
+          // Quick Text & Link Sharing
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Share Text or Link',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _textShareController,
+                          decoration: const InputDecoration(
+                            hintText: 'Paste a link, note, or code snippet...',
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      ElevatedButton.icon(
+                        icon: const Icon(Icons.send_rounded, size: 16),
+                        label: const Text('Beam'),
+                        onPressed: () async {
+                          final textToSend = _textShareController.text.trim();
+                          if (textToSend.isNotEmpty) {
+                            final messenger = ScaffoldMessenger.of(context);
+                            try {
+                              await _webRtcService.sendText(textToSend);
+                              _textShareController.clear();
+                              messenger.showSnackBar(
+                                const SnackBar(content: Text('Beam dispatched!')),
+                              );
+                            } catch (e) {
+                              messenger.showSnackBar(
+                                SnackBar(content: Text('Not connected: $e')),
+                              );
+                            }
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildReceiveView() {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Ad-hoc 6-digit PIN Card
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                children: [
+                  const Text(
+                    'Receive via Instant Room Code',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Share this ephemeral 6-digit PIN with a remote sender',
+                    style: TextStyle(color: Colors.grey, fontSize: 12),
+                  ),
+                  const SizedBox(height: 16),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0F172A),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: Theme.of(context).colorScheme.primary),
+                    ),
+                    child: const Text(
+                      '7 4 9 - 2 0 3',
+                      style: TextStyle(
+                        fontSize: 28,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 4,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+
+          // Received Messages / Links / Files
+          Text(
+            'Received Items (${_receivedMessages.length})',
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+          ),
+          const SizedBox(height: 12),
+          if (_receivedMessages.isEmpty)
+            const Center(
+              child: Padding(
+                padding: EdgeInsets.symmetric(vertical: 40),
+                child: Text('Waiting for incoming transfers...', style: TextStyle(color: Colors.grey)),
+              ),
+            )
+          else
+            ListView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: _receivedMessages.length,
+              itemBuilder: (context, index) {
+                final msg = _receivedMessages[index];
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: ListTile(
+                    leading: const Icon(Icons.link_rounded),
+                    title: Text(msg),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.copy_rounded, size: 18),
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: msg));
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Copied to clipboard!')),
+                        );
+                      },
+                    ),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDevicesView() {
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        const Text(
+          'Trusted Devices Mesh',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'Devices paired with permanent E2EE keys. Send files with 1 tap.',
+          style: TextStyle(color: Colors.grey, fontSize: 12),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.laptop_mac_rounded),
+            title: const Text('MacBook Air M2'),
+            subtitle: const Text('Online • Same Wi-Fi (LAN Direct)'),
+            trailing: ElevatedButton(
+              onPressed: () {},
+              child: const Text('Send'),
+            ),
+          ),
+        ),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.phone_android_rounded),
+            title: const Text('Pixel 8 Pro'),
+            subtitle: const Text('Online • WAN WebRTC (Cellular 5G)'),
+            trailing: ElevatedButton(
+              onPressed: () {},
+              child: const Text('Send'),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSettingsView() {
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        const Text(
+          'Settings & Network Profile',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Column(
+            children: [
+              ListTile(
+                title: const Text('Device Alias'),
+                subtitle: const Text('Windows Workstation (Aether-Node)'),
+                trailing: const Icon(Icons.edit, size: 18),
+                onTap: () {},
+              ),
+              const Divider(height: 1),
+              SwitchListTile(
+                title: const Text('Local Network Discovery (mDNS)'),
+                subtitle: const Text('Enable automatic high-speed Wi-Fi discovery'),
+                value: true,
+                onChanged: (val) {},
+              ),
+              const Divider(height: 1),
+              const ListTile(
+                title: Text('STUN Traversal Engine'),
+                subtitle: Text('Google Public STUN (stun.l.google.com:19302)'),
+                trailing: Chip(
+                  label: Text('Free', style: TextStyle(color: Colors.greenAccent, fontSize: 11)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}

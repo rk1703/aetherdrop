@@ -22,7 +22,7 @@ class AetherPacket {
     required Uint8List ciphertext,
     required Uint8List macTag,
   }) {
-    final headerLength = 24;
+    const headerLength = 24;
     final totalLength = headerLength + ciphertext.length + macTag.length;
     final buffer = Uint8List(totalLength);
     final byteData = ByteData.sublistView(buffer);
