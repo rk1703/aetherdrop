@@ -6,15 +6,15 @@ import '../../core/models/device.dart';
 import '../../core/models/file_metadata.dart';
 
 class LanClient {
-  final HttpClient _httpClient = HttpClient();
+  final HttpClient? _httpClient;
 
-  LanClient() {
-    _httpClient.connectionTimeout = const Duration(seconds: 3);
+  LanClient() : _httpClient = kIsWeb ? null : HttpClient() {
+    _httpClient?.connectionTimeout = const Duration(seconds: 3);
   }
 
   /// Ping a potential LAN device IP:port to fetch its metadata
   Future<Device?> probeDevice(String ip, int port) async {
-    if (kIsWeb) return null;
+    if (kIsWeb || _httpClient == null) return null;
 
     try {
       final uri = Uri.parse('http://$ip:$port/api/aether/info');
@@ -39,7 +39,7 @@ class LanClient {
     required String senderAlias,
     required String text,
   }) async {
-    if (kIsWeb) return false;
+    if (kIsWeb || _httpClient == null) return false;
 
     try {
       final uri = Uri.parse('http://$targetIp:$targetPort/api/aether/text');
@@ -70,7 +70,7 @@ class LanClient {
     required List<SharedFileMetadata> files,
     String? text,
   }) async {
-    if (kIsWeb) return false;
+    if (kIsWeb || _httpClient == null) return false;
 
     try {
       final uri = Uri.parse('http://$targetIp:$targetPort/api/aether/transfer-request');
@@ -107,7 +107,7 @@ class LanClient {
     required Stream<List<int>> byteStream,
     Function(int sentBytes)? onProgress,
   }) async {
-    if (kIsWeb) return false;
+    if (kIsWeb || _httpClient == null) return false;
 
     try {
       final uri = Uri.parse('http://$targetIp:$targetPort/api/aether/upload');
@@ -134,6 +134,6 @@ class LanClient {
   }
 
   void close() {
-    _httpClient.close(force: true);
+    _httpClient?.close(force: true);
   }
 }

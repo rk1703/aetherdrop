@@ -10,9 +10,9 @@ import 'webrtc_service.dart';
 
 class SmartRouter {
   final Device localDevice;
-  late final LocalHttpServer _localServer;
-  late final LanDiscoveryService _lanDiscovery;
-  final LanClient _lanClient = LanClient();
+  late final LocalHttpServer? _localServer;
+  late final LanDiscoveryService? _lanDiscovery;
+  late final LanClient? _lanClient;
   final WebRtcService _webRtcService = WebRtcService();
 
   List<Device> _nearbyLanDevices = [];
@@ -25,24 +25,33 @@ class SmartRouter {
   Map<String, TransferSession> get sessions => _sessions;
 
   SmartRouter({required this.localDevice}) {
-    _localServer = LocalHttpServer(
-      localDevice: localDevice,
-      onTransferRequest: _handleIncomingTransferApproval,
-      onTextReceived: _handleIncomingText,
-    );
+    if (!kIsWeb) {
+      _localServer = LocalHttpServer(
+        localDevice: localDevice,
+        onTransferRequest: _handleIncomingTransferApproval,
+        onTextReceived: _handleIncomingText,
+      );
 
-    _lanDiscovery = LanDiscoveryService(
-      localDevice: localDevice,
-      localPort: LocalHttpServer.defaultPort,
-    );
+      _lanDiscovery = LanDiscoveryService(
+        localDevice: localDevice,
+        localPort: LocalHttpServer.defaultPort,
+      );
+      _lanClient = LanClient();
+    } else {
+      _localServer = null;
+      _lanDiscovery = null;
+      _lanClient = null;
+    }
   }
 
   Future<void> initialize() async {
-    if (!kIsWeb) {
-      final port = await _localServer.start();
+    final server = _localServer;
+    final discovery = _lanDiscovery;
+    if (!kIsWeb && server != null && discovery != null) {
+      final port = await server.start();
       if (port != null) {
-        await _lanDiscovery.start();
-        _lanDiscovery.peersStream.listen((peers) {
+        await discovery.start();
+        discovery.peersStream.listen((peers) {
           _nearbyLanDevices = peers;
         });
       }
@@ -54,10 +63,11 @@ class SmartRouter {
     required Device targetDevice,
     required String text,
   }) async {
-    // 1. Try LAN Route first if target has local IP
-    if (!kIsWeb && targetDevice.lanIps.isNotEmpty && targetDevice.listenPort != null) {
+    // 1. Try LAN Route first if target has local IP and client is available
+    final client = _lanClient;
+    if (!kIsWeb && client != null && targetDevice.lanIps.isNotEmpty && targetDevice.listenPort != null) {
       for (final ip in targetDevice.lanIps) {
-        final success = await _lanClient.sendText(
+        final success = await client.sendText(
           targetIp: ip,
           targetPort: targetDevice.listenPort!,
           senderAlias: localDevice.alias,
@@ -81,7 +91,6 @@ class SmartRouter {
     List<SharedFileMetadata> files,
     String? text,
   ) async {
-    // Auto-approve if trusted device, otherwise UI prompt
     return true;
   }
 
@@ -90,9 +99,9 @@ class SmartRouter {
   }
 
   void dispose() {
-    _localServer.stop();
-    _lanDiscovery.stop();
-    _lanClient.close();
+    _localServer?.stop();
+    _lanDiscovery?.stop();
+    _lanClient?.close();
     _webRtcService.dispose();
     _activeSessionsController.close();
   }
