@@ -182,20 +182,23 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   }
 
   Future<void> _pickFiles() async {
-    final result = await FilePicker.platform.pickFiles(allowMultiple: true);
-    if (result != null && result.files.isNotEmpty) {
+    final files = await FilePicker.pickFiles();
+    if (files.isNotEmpty) {
+      final List<SharedFileMetadata> newFiles = [];
+      for (var f in files) {
+        final size = f.lengthSync() ?? (await f.length()) ?? 0;
+        newFiles.add(
+          SharedFileMetadata(
+            id: DateTime.now().microsecondsSinceEpoch.toString(),
+            name: f.name,
+            size: size,
+            mimeType: f.extension ?? 'application/octet-stream',
+            localPath: f.path,
+          ),
+        );
+      }
       setState(() {
-        for (var f in result.files) {
-          _selectedFiles.add(
-            SharedFileMetadata(
-              id: DateTime.now().microsecondsSinceEpoch.toString(),
-              name: f.name,
-              size: f.size,
-              mimeType: f.extension ?? 'application/octet-stream',
-              localPath: f.path,
-            ),
-          );
-        }
+        _selectedFiles.addAll(newFiles);
       });
     }
   }
