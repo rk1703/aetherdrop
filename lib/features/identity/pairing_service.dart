@@ -9,6 +9,8 @@ class PairingPayload {
   final DevicePlatform platform;
   final String x25519PublicKey;
   final String ed25519PublicKey;
+  final List<String> lanIps;
+  final int? listenPort;
   final int timestamp;
   final String signature;
 
@@ -18,6 +20,8 @@ class PairingPayload {
     required this.platform,
     required this.x25519PublicKey,
     required this.ed25519PublicKey,
+    this.lanIps = const [],
+    this.listenPort,
     required this.timestamp,
     required this.signature,
   });
@@ -30,6 +34,8 @@ class PairingPayload {
       'platform': platform.name,
       'x25519': x25519PublicKey,
       'ed25519': ed25519PublicKey,
+      'ips': lanIps,
+      'port': listenPort,
       'ts': timestamp,
       'sig': signature,
     };
@@ -45,6 +51,8 @@ class PairingPayload {
       ),
       x25519PublicKey: json['x25519'] as String,
       ed25519PublicKey: json['ed25519'] as String,
+      lanIps: (json['ips'] as List<dynamic>?)?.map((e) => e.toString()).toList() ?? [],
+      listenPort: json['port'] as int?,
       timestamp: json['ts'] as int,
       signature: json['sig'] as String,
     );
@@ -79,7 +87,7 @@ class PairingService {
   }) async {
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final unsignedData = utf8.encode(
-      '${localDevice.id}:${localDevice.alias}:${localDevice.platform.name}:${keyBundle.x25519PublicKeyBase64}:${keyBundle.ed25519PublicKeyBase64}:$timestamp',
+      '${localDevice.id}:${localDevice.alias}:${localDevice.platform.name}:${keyBundle.x25519PublicKeyBase64}:${keyBundle.ed25519PublicKeyBase64}:${localDevice.lanIps.join(",")}:${localDevice.listenPort ?? 53317}:$timestamp',
     );
 
     final signature = await _cryptoService.signData(
@@ -93,6 +101,8 @@ class PairingService {
       platform: localDevice.platform,
       x25519PublicKey: keyBundle.x25519PublicKeyBase64,
       ed25519PublicKey: keyBundle.ed25519PublicKeyBase64,
+      lanIps: localDevice.lanIps,
+      listenPort: localDevice.listenPort ?? 53317,
       timestamp: timestamp,
       signature: signature,
     );
@@ -100,15 +110,26 @@ class PairingService {
 
   /// Verify and extract Device from scanned QR pairing payload
   Future<Device?> verifyAndExtractDevice(PairingPayload payload) async {
-    final unsignedData = utf8.encode(
-      '${payload.deviceId}:${payload.alias}:${payload.platform.name}:${payload.x25519PublicKey}:${payload.ed25519PublicKey}:${payload.timestamp}',
+    final unsignedDataWithIps = utf8.encode(
+      '${payload.deviceId}:${payload.alias}:${payload.platform.name}:${payload.x25519PublicKey}:${payload.ed25519PublicKey}:${payload.lanIps.join(",")}:${payload.listenPort ?? 53317}:${payload.timestamp}',
     );
 
-    final isValid = await _cryptoService.verifySignature(
-      data: unsignedData,
+    var isValid = await _cryptoService.verifySignature(
+      data: unsignedDataWithIps,
       signatureBase64: payload.signature,
       ed25519PublicKeyBase64: payload.ed25519PublicKey,
     );
+
+    if (!isValid) {
+      final legacyData = utf8.encode(
+        '${payload.deviceId}:${payload.alias}:${payload.platform.name}:${payload.x25519PublicKey}:${payload.ed25519PublicKey}:${payload.timestamp}',
+      );
+      isValid = await _cryptoService.verifySignature(
+        data: legacyData,
+        signatureBase64: payload.signature,
+        ed25519PublicKeyBase64: payload.ed25519PublicKey,
+      );
+    }
 
     if (!isValid) return null;
 
@@ -116,6 +137,8 @@ class PairingService {
       id: payload.deviceId,
       alias: payload.alias,
       platform: payload.platform,
+      lanIps: payload.lanIps,
+      listenPort: payload.listenPort ?? 53317,
       x25519PublicKey: payload.x25519PublicKey,
       ed25519PublicKey: payload.ed25519PublicKey,
       lastSeen: DateTime.now(),

@@ -7,6 +7,7 @@ import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
 import '../../core/models/device.dart';
 import '../../core/models/file_metadata.dart';
+import '../../features/identity/pairing_service.dart';
 
 typedef TransferApprovalCallback = Future<bool> Function(
   Device sender,
@@ -15,6 +16,10 @@ typedef TransferApprovalCallback = Future<bool> Function(
 );
 
 typedef TextReceivedCallback = void Function(String senderAlias, String text);
+typedef PairHandshakeCallback = Future<bool> Function(PairingPayload payload);
+typedef FileProgressCallback = void Function(String sessionId, String fileName, int receivedBytes, int totalBytes);
+typedef FileCompletedCallback = void Function(String sessionId, String fileName, String savedPath, int totalBytes);
+typedef DownloadDirectoryProvider = Future<String> Function();
 
 class LocalHttpServer {
   static const int defaultPort = 53317;
@@ -27,6 +32,10 @@ class LocalHttpServer {
   final Device localDevice;
   final TransferApprovalCallback? onTransferRequest;
   final TextReceivedCallback? onTextReceived;
+  final PairHandshakeCallback? onPairHandshake;
+  final FileProgressCallback? onFileProgress;
+  final FileCompletedCallback? onFileCompleted;
+  final DownloadDirectoryProvider? getDownloadDirectory;
 
   final _incomingFilesController = StreamController<Map<String, dynamic>>.broadcast();
   Stream<Map<String, dynamic>> get incomingFilesStream => _incomingFilesController.stream;
@@ -35,6 +44,10 @@ class LocalHttpServer {
     required this.localDevice,
     this.onTransferRequest,
     this.onTextReceived,
+    this.onPairHandshake,
+    this.onFileProgress,
+    this.onFileCompleted,
+    this.getDownloadDirectory,
   });
 
   Future<int?> start({int initialPort = defaultPort}) async {
@@ -104,10 +117,35 @@ class LocalHttpServer {
       }
     });
 
-    // 4. Binary Upload Stream Endpoint
+    // 4. Reciprocal Pairing Handshake Endpoint (Bidirectional Pairing)
+    appRouter.post('/api/aether/pair-handshake', (Request request) async {
+      try {
+        final bodyStr = await request.readAsString();
+        final json = jsonDecode(bodyStr) as Map<String, dynamic>;
+        final payload = PairingPayload.fromJson(json);
+
+        bool success = true;
+        if (onPairHandshake != null) {
+          success = await onPairHandshake!(payload);
+        }
+
+        return Response.ok(
+          jsonEncode({
+            'status': success ? 'PAIRED' : 'REJECTED',
+            'alias': localDevice.alias,
+          }),
+          headers: {'content-type': 'application/json'},
+        );
+      } catch (e) {
+        return Response.badRequest(body: 'Malformed pair handshake: $e');
+      }
+    });
+
+    // 5. Binary Upload Stream Endpoint (Writes real file to receiver disk)
     appRouter.post('/api/aether/upload', (Request request) async {
       final sessionId = request.headers['x-session-id'] ?? 'unknown';
-      final fileName = request.headers['x-file-name'] ?? 'received_file';
+      final rawFileName = request.headers['x-file-name'] ?? 'received_file';
+      final fileName = Uri.decodeComponent(rawFileName);
       final fileSize = int.tryParse(request.headers['x-file-size'] ?? '0') ?? 0;
 
       // Notify UI of incoming file stream
@@ -117,20 +155,59 @@ class LocalHttpServer {
         'fileSize': fileSize,
       });
 
-      // Stream incoming bytes to disk or memory
-      var receivedBytes = 0;
-      await for (final chunk in request.read()) {
-        receivedBytes += chunk.length;
-        // In full production, chunks stream to IOSink to disk
-      }
+      try {
+        String targetDir = '';
+        if (getDownloadDirectory != null) {
+          targetDir = await getDownloadDirectory!();
+        }
+        if (targetDir.isEmpty) {
+          targetDir = Directory.current.path;
+        }
 
-      return Response.ok(
-        jsonEncode({
-          'status': 'COMPLETED',
-          'receivedBytes': receivedBytes,
-        }),
-        headers: {'content-type': 'application/json'},
-      );
+        final dir = Directory(targetDir);
+        if (!dir.existsSync()) {
+          dir.createSync(recursive: true);
+        }
+
+        // Avoid overwriting existing files
+        var targetFile = File('${dir.path}${Platform.pathSeparator}$fileName');
+        if (targetFile.existsSync()) {
+          final dotIndex = fileName.lastIndexOf('.');
+          final nameWithoutExt = dotIndex != -1 ? fileName.substring(0, dotIndex) : fileName;
+          final ext = dotIndex != -1 ? fileName.substring(dotIndex) : '';
+          int counter = 1;
+          while (targetFile.existsSync()) {
+            targetFile = File('${dir.path}${Platform.pathSeparator}$nameWithoutExt ($counter)$ext');
+            counter++;
+          }
+        }
+
+        final sink = targetFile.openWrite();
+        var receivedBytes = 0;
+
+        await for (final chunk in request.read()) {
+          sink.add(chunk);
+          receivedBytes += chunk.length;
+          onFileProgress?.call(sessionId, fileName, receivedBytes, fileSize);
+        }
+
+        await sink.flush();
+        await sink.close();
+
+        onFileCompleted?.call(sessionId, fileName, targetFile.path, receivedBytes);
+
+        return Response.ok(
+          jsonEncode({
+            'status': 'COMPLETED',
+            'savedPath': targetFile.path,
+            'receivedBytes': receivedBytes,
+          }),
+          headers: {'content-type': 'application/json'},
+        );
+      } catch (e) {
+        debugPrint('[LocalHttpServer] Error writing uploaded file: $e');
+        return Response.internalServerError(body: 'Failed to write file: $e');
+      }
     });
 
     final handler = const Pipeline()

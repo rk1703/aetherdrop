@@ -12,6 +12,15 @@ class KeychainService {
   static const String _keyEd25519Private = 'aether_ed25519_private';
   static const String _keyEd25519Public = 'aether_ed25519_public';
   static const String _keyTrustedDevices = 'aether_trusted_devices';
+  static const String _keyDownloadDirectory = 'aether_download_dir';
+
+  Future<String?> getDownloadDirectory() async {
+    return _readSecure(_keyDownloadDirectory);
+  }
+
+  Future<void> saveDownloadDirectory(String path) async {
+    await _writeSecure(_keyDownloadDirectory, path);
+  }
 
   Future<String?> _readSecure(String key) async {
     try {

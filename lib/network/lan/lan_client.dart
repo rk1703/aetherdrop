@@ -4,12 +4,35 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../../core/models/device.dart';
 import '../../core/models/file_metadata.dart';
+import '../../features/identity/pairing_service.dart';
 
 class LanClient {
   final HttpClient? _httpClient;
 
   LanClient() : _httpClient = kIsWeb ? null : HttpClient() {
     _httpClient?.connectionTimeout = const Duration(seconds: 3);
+  }
+
+  /// Send bidirectional pairing handshake to a remote peer over LAN/HTTP
+  Future<bool> sendPairHandshake({
+    required String targetIp,
+    required int targetPort,
+    required PairingPayload payload,
+  }) async {
+    if (kIsWeb || _httpClient == null) return false;
+
+    try {
+      final uri = Uri.parse('http://$targetIp:$targetPort/api/aether/pair-handshake');
+      final request = await _httpClient.postUrl(uri);
+      request.headers.contentType = ContentType.json;
+      request.write(jsonEncode(payload.toJson()));
+
+      final response = await request.close().timeout(const Duration(seconds: 4));
+      return response.statusCode == 200;
+    } catch (e) {
+      debugPrint('[LanClient] Pair handshake failed to $targetIp:$targetPort: $e');
+      return false;
+    }
   }
 
   /// Ping a potential LAN device IP:port to fetch its metadata

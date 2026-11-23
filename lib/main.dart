@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'core/models/device.dart';
 import 'core/models/file_metadata.dart';
@@ -11,7 +12,9 @@ import 'core/models/transfer_session.dart';
 import 'core/crypto/crypto_service.dart';
 import 'core/storage/keychain_service.dart';
 import 'features/identity/pairing_service.dart';
+import 'features/identity/qr_scanner_screen.dart';
 import 'features/transfer/transfer_manager.dart';
+import 'network/lan/local_server.dart';
 import 'network/smart_router.dart';
 import 'network/webrtc_service.dart';
 
@@ -77,12 +80,53 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   CryptoKeyPairBundle? _keyBundle;
   List<Device> _trustedDevices = [];
   String _adHocPin = '';
+  String _currentDownloadDir = '';
 
   final List<SharedFileMetadata> _selectedFiles = [];
   final TextEditingController _textShareController = TextEditingController();
   final List<String> _receivedMessages = [];
   WebRtcConnectionState _rtcState = WebRtcConnectionState.disconnected;
   List<Device> _discoveredLanPeers = [];
+
+  Future<List<String>> _getLocalIpAddresses() async {
+    if (kIsWeb) return [];
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLinkLocal: false,
+      );
+      final ips = <String>[];
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
+          if (!addr.isLoopback && !addr.isLinkLocal) {
+            ips.add(addr.address);
+          }
+        }
+      }
+      return ips;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<String> _getDefaultDownloadPath() async {
+    final saved = await _keychainService.getDownloadDirectory();
+    if (saved != null && saved.isNotEmpty) return saved;
+
+    if (kIsWeb) return '';
+    try {
+      if (Platform.isAndroid) {
+        final dir = Directory('/storage/emulated/0/Download');
+        if (await dir.exists()) return dir.path;
+      }
+      final downloadsDir = await getDownloadsDirectory();
+      if (downloadsDir != null) return downloadsDir.path;
+      final appDir = await getApplicationDocumentsDirectory();
+      return appDir.path;
+    } catch (_) {
+      return '';
+    }
+  }
 
   @override
   void initState() {
@@ -129,19 +173,95 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       final deviceId = await _keychainService.getOrCreateDeviceId();
       _keyBundle = await _keychainService.getOrGenerateIdentityKeys(_cryptoService);
       _trustedDevices = await _keychainService.getTrustedDevices();
+      _currentDownloadDir = await _getDefaultDownloadPath();
+
+      final localIps = await _getLocalIpAddresses();
 
       _localDevice = Device(
         id: deviceId,
         alias: alias,
         platform: platform,
+        lanIps: localIps,
+        listenPort: LocalHttpServer.defaultPort,
         x25519PublicKey: _keyBundle?.x25519PublicKeyBase64,
         ed25519PublicKey: _keyBundle?.ed25519PublicKeyBase64,
         lastSeen: DateTime.now(),
       );
 
-      final router = SmartRouter(localDevice: _localDevice);
+      final router = SmartRouter(
+        localDevice: _localDevice,
+        getDownloadDirectory: () async {
+          if (_currentDownloadDir.isNotEmpty) return _currentDownloadDir;
+          return await _getDefaultDownloadPath();
+        },
+        onPairHandshake: (payload) async {
+          final verified = await _pairingService.verifyAndExtractDevice(payload);
+          if (verified != null) {
+            await _keychainService.addTrustedDevice(verified);
+            final updated = await _keychainService.getTrustedDevices();
+            if (mounted) {
+              setState(() => _trustedDevices = updated);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('Automatically paired reciprocally with ${verified.alias}!')),
+              );
+            }
+            return true;
+          }
+          return false;
+        },
+        onFileProgress: (sessionId, fileName, receivedBytes, totalBytes) {
+          if (_transferManager.activeSession == null || _transferManager.activeSession?.sessionId != sessionId) {
+            _transferManager.startSession(
+              peer: Device(id: 'incoming', alias: 'Peer', platform: DevicePlatform.unknown, lastSeen: DateTime.now()),
+              isSender: false,
+              route: TransferRoute.lanDirect,
+              files: [SharedFileMetadata(id: sessionId, name: fileName, size: totalBytes, mimeType: 'file')],
+            );
+          }
+          final pct = totalBytes > 0 ? (receivedBytes / totalBytes).clamp(0.0, 1.0) : 0.0;
+          _transferManager.updateProgress(
+            bytesTransferred: receivedBytes,
+            progressPercent: pct,
+            speedBytesPerSec: 0,
+          );
+        },
+        onFileCompleted: (sessionId, fileName, savedPath, totalBytes) {
+          _transferManager.updateProgress(
+            bytesTransferred: totalBytes,
+            progressPercent: 1.0,
+            speedBytesPerSec: 0,
+          );
+          _transferManager.complete();
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('Saved: $fileName\nLocation: $savedPath'),
+                duration: const Duration(seconds: 4),
+              ),
+            );
+          }
+        },
+        onTextReceived: (senderAlias, text) {
+          if (mounted) {
+            setState(() => _receivedMessages.insert(0, '$senderAlias: $text'));
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('$senderAlias: $text'),
+                action: SnackBarAction(
+                  label: 'Copy',
+                  onPressed: () => Clipboard.setData(ClipboardData(text: text)),
+                ),
+              ),
+            );
+          }
+        },
+      );
       await router.initialize();
       _smartRouter = router;
+
+      router.nearbyDevicesStream.listen((peers) {
+        if (mounted) setState(() => _discoveredLanPeers = peers);
+      });
 
       router.activeSessionsStream.listen((_) {
         if (mounted) setState(() {});
@@ -225,7 +345,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     final route = isLan ? TransferRoute.lanDirect : TransferRoute.wanWebRTC;
 
     if (_selectedFiles.isNotEmpty) {
-      // Start tracked chunked streaming session
+      final sessionId = 'tx_${DateTime.now().millisecondsSinceEpoch}';
       _transferManager.startSession(
         peer: target,
         isSender: true,
@@ -234,38 +354,55 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       );
 
       final totalBytes = _selectedFiles.fold<int>(0, (sum, f) => sum + f.size);
-      int sent = 0;
-      const chunkSize = 256 * 1024; // 256 KB chunk simulation
+      int totalSentSoFar = 0;
+      bool allSucceeded = true;
 
-      Timer.periodic(const Duration(milliseconds: 50), (timer) {
-        if (_transferManager.isCancelled) {
-          timer.cancel();
-          return;
+      for (final file in _selectedFiles) {
+        if (_transferManager.isCancelled) break;
+        int fileSent = 0;
+        final success = await _smartRouter!.streamFileToDevice(
+          targetDevice: target,
+          file: file,
+          sessionId: sessionId,
+          onProgress: (sentBytes) {
+            fileSent = sentBytes;
+            final overallSent = totalSentSoFar + fileSent;
+            final pct = totalBytes > 0 ? (overallSent / totalBytes).clamp(0.0, 1.0) : 1.0;
+            _transferManager.updateProgress(
+              bytesTransferred: overallSent,
+              progressPercent: pct,
+              speedBytesPerSec: 0,
+            );
+          },
+        );
+        if (!success) {
+          allSucceeded = false;
+          break;
         }
-        if (_transferManager.isPaused) return;
+        totalSentSoFar += file.size;
+      }
 
-        sent += chunkSize;
-        const speed = (chunkSize / 0.05); // ~5 MB/s
-        if (sent >= totalBytes) {
-          timer.cancel();
-          _transferManager.updateProgress(
-            bytesTransferred: totalBytes,
-            progressPercent: 1.0,
-            speedBytesPerSec: 0,
-          );
-          _transferManager.complete();
-          messenger.showSnackBar(
-            SnackBar(content: Text('Transferred ${_selectedFiles.length} files to ${target.alias}!')),
-          );
-          setState(() => _selectedFiles.clear());
-        } else {
-          _transferManager.updateProgress(
-            bytesTransferred: sent,
-            progressPercent: (sent / totalBytes).clamp(0.0, 1.0),
-            speedBytesPerSec: speed,
-          );
-        }
-      });
+      if (allSucceeded && !_transferManager.isCancelled) {
+        _transferManager.updateProgress(
+          bytesTransferred: totalBytes,
+          progressPercent: 1.0,
+          speedBytesPerSec: 0,
+        );
+        _transferManager.complete();
+        messenger.showSnackBar(
+          SnackBar(content: Text('Transferred ${_selectedFiles.length} files to ${target.alias}!')),
+        );
+        setState(() => _selectedFiles.clear());
+      } else if (_transferManager.isCancelled) {
+        messenger.showSnackBar(
+          const SnackBar(content: Text('Transfer cancelled.')),
+        );
+      } else {
+        _transferManager.fail('Transfer failed. Ensure ${target.alias} is reachable.');
+        messenger.showSnackBar(
+          SnackBar(content: Text('Failed to transfer files to ${target.alias}!')),
+        );
+      }
     } else {
       // Send quick text/link
       try {
@@ -283,6 +420,56 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           SnackBar(content: Text('Transfer failed: $e')),
         );
       }
+    }
+  }
+
+  Future<void> _handlePairingToken(String token) async {
+    final parsed = PairingPayload.fromBase64String(token.trim());
+    if (parsed == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Invalid pairing token!')),
+        );
+      }
+      return;
+    }
+
+    final verifiedDevice = await _pairingService.verifyAndExtractDevice(parsed);
+    if (verifiedDevice == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Token signature verification failed!')),
+        );
+      }
+      return;
+    }
+
+    // 1. Add peer to local trusted devices
+    await _keychainService.addTrustedDevice(verifiedDevice);
+    final updated = await _keychainService.getTrustedDevices();
+    if (mounted) {
+      setState(() => _trustedDevices = updated);
+    }
+
+    // 2. Perform reciprocal handshake: send local pairing payload back to peer over LAN
+    if (_keyBundle != null && _smartRouter != null && verifiedDevice.lanIps.isNotEmpty) {
+      final myPayload = await _pairingService.createSignedPairingPayload(
+        localDevice: _localDevice,
+        keyBundle: _keyBundle!,
+      );
+      final handshakeOk = await _smartRouter!.sendPairHandshake(
+        targetDevice: verifiedDevice,
+        payload: myPayload,
+      );
+      if (handshakeOk) {
+        debugPrint('[Pairing] Reciprocal handshake successful with ${verifiedDevice.alias}');
+      }
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Paired with ${verifiedDevice.alias}!')),
+      );
     }
   }
 
@@ -353,15 +540,41 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                   ),
                 ),
                 const SizedBox(height: 16),
-                OutlinedButton.icon(
-                  icon: const Icon(Icons.copy_rounded, size: 16),
-                  label: const Text('Copy Pairing Token'),
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: qrData));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Pairing token copied!')),
-                    );
-                  },
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.copy_rounded, size: 16),
+                      label: const Text('Copy Pairing Token'),
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: qrData));
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Pairing token copied!')),
+                        );
+                      },
+                    ),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Theme.of(context).colorScheme.primary,
+                        foregroundColor: Colors.white,
+                      ),
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                      label: const Text('Scan QR Code with Camera'),
+                      onPressed: () async {
+                        Navigator.pop(context);
+                        final scannedCode = await Navigator.of(context).push<String>(
+                          MaterialPageRoute(
+                            builder: (_) => const QrScannerScreen(),
+                          ),
+                        );
+                        if (scannedCode != null && scannedCode.isNotEmpty) {
+                          await _handlePairingToken(scannedCode);
+                        }
+                      },
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 20),
                 const Divider(),
@@ -391,26 +604,9 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                       child: const Text('Add'),
                       onPressed: () async {
                         final input = tokenInputController.text.trim();
-                        final parsed = PairingPayload.fromBase64String(input);
-                        if (parsed != null) {
-                          final verifiedDevice = await _pairingService.verifyAndExtractDevice(parsed);
-                          if (verifiedDevice != null) {
-                            await _keychainService.addTrustedDevice(verifiedDevice);
-                            final updated = await _keychainService.getTrustedDevices();
-                            setState(() => _trustedDevices = updated);
-                            if (context.mounted) {
-                              Navigator.pop(context);
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text('Paired with ${verifiedDevice.alias}!')),
-                              );
-                            }
-                            return;
-                          }
-                        }
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Invalid or corrupted pairing token!')),
-                          );
+                        if (input.isNotEmpty) {
+                          Navigator.pop(context);
+                          await _handlePairingToken(input);
                         }
                       },
                     ),
@@ -522,7 +718,9 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                     Text(
                       isCompleted
                           ? 'Transfer Complete!'
-                          : 'Sending to ${session.peerAlias} ($routeLabel)',
+                          : (session.isSender
+                              ? 'Sending to ${session.peerAlias} ($routeLabel)'
+                              : 'Receiving from ${session.peerAlias} ($routeLabel)'),
                       style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                     ),
                     Text(
@@ -727,6 +925,66 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     );
   }
 
+  void _showDirectIpConnectDialog() {
+    final ipController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xFF1E293B),
+        title: const Text('Connect by IP Address'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Enter the local IP address of your peer device (useful across Wi-Fi / Ethernet subnets):',
+              style: TextStyle(color: Colors.grey, fontSize: 13),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: ipController,
+              decoration: const InputDecoration(
+                labelText: 'Peer IP Address',
+                hintText: 'e.g. 10.5.44.173 or 10.5.26.17',
+                border: OutlineInputBorder(),
+              ),
+              keyboardType: TextInputType.datetime,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final ip = ipController.text.trim();
+              if (ip.isNotEmpty) {
+                Navigator.pop(context);
+                final messenger = ScaffoldMessenger.of(context);
+                messenger.showSnackBar(
+                  SnackBar(content: Text('Connecting to $ip:53317...')),
+                );
+                final dev = await _smartRouter?.probeAndConnectIp(ip);
+                if (dev != null) {
+                  messenger.showSnackBar(
+                    SnackBar(content: Text('Connected to ${dev.alias} at $ip!')),
+                  );
+                } else {
+                  messenger.showSnackBar(
+                    SnackBar(content: Text('Could not reach device at $ip:53317. Verify the IP and ensure AetherDrop is open.')),
+                  );
+                }
+              }
+            },
+            child: const Text('Connect'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildSendView() {
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
@@ -746,7 +1004,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                       const SizedBox(width: 8),
                       const Expanded(
                         child: Text(
-                          'Nearby Devices on Same Wi-Fi (LAN Direct)',
+                          'Nearby Devices (LAN Direct)',
                           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -761,6 +1019,32 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                       ),
                     ],
                   ),
+                  if (_localDevice.lanIps.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8, bottom: 4),
+                      child: Row(
+                        children: [
+                          Icon(Icons.wifi_rounded, size: 14, color: Colors.grey[400]),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'Your IP: ${_localDevice.lanIps.join(", ")}',
+                              style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                            ),
+                            icon: const Icon(Icons.add_link_rounded, size: 16),
+                            label: const Text('Connect by IP', style: TextStyle(fontSize: 12)),
+                            onPressed: _showDirectIpConnectDialog,
+                          ),
+                        ],
+                      ),
+                    ),
                   const SizedBox(height: 12),
                   if (_discoveredLanPeers.isEmpty)
                     Container(
@@ -1233,6 +1517,43 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                 subtitle: Text('Google Public STUN (stun.l.google.com:19302)'),
                 trailing: Chip(
                   label: Text('Free', style: TextStyle(color: Colors.greenAccent, fontSize: 11)),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 24),
+        const Text(
+          'File Storage & Transfers',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Column(
+            children: [
+              ListTile(
+                leading: const Icon(Icons.folder_open_rounded, color: Color(0xFF6366F1)),
+                title: const Text('Save Received Files To'),
+                subtitle: Text(
+                  _currentDownloadDir.isNotEmpty ? _currentDownloadDir : 'Default Downloads Directory',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                trailing: ElevatedButton.icon(
+                  icon: const Icon(Icons.edit_location_alt_rounded, size: 16),
+                  label: const Text('Change'),
+                  onPressed: () async {
+                    final messenger = ScaffoldMessenger.of(context);
+                    final selectedPath = await FilePicker.getDirectoryPath();
+                    if (selectedPath != null && selectedPath.isNotEmpty) {
+                      await _keychainService.saveDownloadDirectory(selectedPath);
+                      if (mounted) {
+                        setState(() => _currentDownloadDir = selectedPath);
+                        messenger.showSnackBar(
+                          SnackBar(content: Text('Download location updated: $selectedPath')),
+                        );
+                      }
+                    }
+                  },
                 ),
               ),
             ],

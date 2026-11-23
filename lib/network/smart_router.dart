@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../core/models/device.dart';
 import '../core/models/file_metadata.dart';
 import '../core/models/transfer_session.dart';
+import '../features/identity/pairing_service.dart';
 import 'lan/local_server.dart';
 import 'lan/lan_client.dart';
 import 'lan/lan_discovery_service.dart';
@@ -21,15 +23,35 @@ class SmartRouter {
   final _activeSessionsController = StreamController<List<TransferSession>>.broadcast();
   Stream<List<TransferSession>> get activeSessionsStream => _activeSessionsController.stream;
 
+  final _nearbyDevicesController = StreamController<List<Device>>.broadcast();
+  Stream<List<Device>> get nearbyDevicesStream => _nearbyDevicesController.stream;
+
   final Map<String, TransferSession> _sessions = {};
   Map<String, TransferSession> get sessions => _sessions;
 
-  SmartRouter({required this.localDevice}) {
+  final PairHandshakeCallback? onPairHandshake;
+  final FileProgressCallback? onFileProgress;
+  final FileCompletedCallback? onFileCompleted;
+  final DownloadDirectoryProvider? getDownloadDirectory;
+  final TextReceivedCallback? onTextReceived;
+
+  SmartRouter({
+    required this.localDevice,
+    this.onPairHandshake,
+    this.onFileProgress,
+    this.onFileCompleted,
+    this.getDownloadDirectory,
+    this.onTextReceived,
+  }) {
     if (!kIsWeb) {
       _localServer = LocalHttpServer(
         localDevice: localDevice,
         onTransferRequest: _handleIncomingTransferApproval,
-        onTextReceived: _handleIncomingText,
+        onTextReceived: onTextReceived ?? _handleIncomingText,
+        onPairHandshake: onPairHandshake,
+        onFileProgress: onFileProgress,
+        onFileCompleted: onFileCompleted,
+        getDownloadDirectory: getDownloadDirectory,
       );
 
       _lanDiscovery = LanDiscoveryService(
@@ -52,10 +74,87 @@ class SmartRouter {
       if (port != null) {
         await discovery.start();
         discovery.peersStream.listen((peers) {
-          _nearbyLanDevices = peers;
+          // Merge beacon discovered peers with any manually connected peers
+          final manual = _nearbyLanDevices.where((d) => !peers.any((p) => p.id == d.id)).toList();
+          _nearbyLanDevices = [...peers, ...manual];
+          _nearbyDevicesController.add(_nearbyLanDevices);
         });
       }
     }
+  }
+
+  /// Probe a specific IP address directly across subnets/routers
+  Future<Device?> probeAndConnectIp(String ip, [int port = LocalHttpServer.defaultPort]) async {
+    final client = _lanClient;
+    if (kIsWeb || client == null) return null;
+
+    final device = await client.probeDevice(ip, port);
+    if (device != null) {
+      // Ensure the device knows its target IP
+      final resolved = Device(
+        id: device.id,
+        alias: device.alias,
+        platform: device.platform,
+        lanIps: [ip],
+        listenPort: port,
+        x25519PublicKey: device.x25519PublicKey,
+        ed25519PublicKey: device.ed25519PublicKey,
+        lastSeen: DateTime.now(),
+        isTrusted: device.isTrusted,
+      );
+      _nearbyLanDevices.removeWhere((d) => d.id == resolved.id);
+      _nearbyLanDevices.insert(0, resolved);
+      _nearbyDevicesController.add(_nearbyLanDevices);
+      return resolved;
+    }
+    return null;
+  }
+
+  /// Stream a file directly to the recipient over LAN with backpressure
+  Future<bool> streamFileToDevice({
+    required Device targetDevice,
+    required SharedFileMetadata file,
+    required String sessionId,
+    required Function(int sentBytes) onProgress,
+  }) async {
+    final client = _lanClient;
+    if (!kIsWeb && client != null && targetDevice.lanIps.isNotEmpty && targetDevice.listenPort != null) {
+      for (final ip in targetDevice.lanIps) {
+        if (file.localPath == null) continue;
+        final fileObj = File(file.localPath!);
+        if (!fileObj.existsSync()) continue;
+        final byteStream = fileObj.openRead();
+        final ok = await client.streamFile(
+          targetIp: ip,
+          targetPort: targetDevice.listenPort!,
+          sessionId: sessionId,
+          fileMetadata: file,
+          byteStream: byteStream,
+          onProgress: onProgress,
+        );
+        if (ok) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Send bidirectional pairing handshake to a remote peer over LAN
+  Future<bool> sendPairHandshake({
+    required Device targetDevice,
+    required PairingPayload payload,
+  }) async {
+    final client = _lanClient;
+    if (!kIsWeb && client != null && targetDevice.lanIps.isNotEmpty && targetDevice.listenPort != null) {
+      for (final ip in targetDevice.lanIps) {
+        final ok = await client.sendPairHandshake(
+          targetIp: ip,
+          targetPort: targetDevice.listenPort!,
+          payload: payload,
+        );
+        if (ok) return true;
+      }
+    }
+    return false;
   }
 
   /// Automatically select best route (LAN direct or WAN WebRTC) and beam text
