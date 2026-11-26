@@ -1,13 +1,17 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'core/models/device.dart';
 import 'core/models/file_metadata.dart';
+import 'core/models/received_item.dart';
 import 'core/models/transfer_session.dart';
 import 'core/crypto/crypto_service.dart';
 import 'core/storage/keychain_service.dart';
@@ -18,8 +22,13 @@ import 'network/lan/local_server.dart';
 import 'network/smart_router.dart';
 import 'network/webrtc_service.dart';
 
-void main() {
+final ValueNotifier<ThemeMode> themeModeNotifier = ValueNotifier<ThemeMode>(ThemeMode.dark);
+
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  final keychain = KeychainService();
+  final savedTheme = await keychain.getThemeMode();
+  themeModeNotifier.value = savedTheme;
   runApp(const AetherDropApp());
 }
 
@@ -28,28 +37,112 @@ class AetherDropApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'AetherDrop',
-      debugShowCheckedModeBanner: false,
-      themeMode: ThemeMode.dark,
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        brightness: Brightness.dark,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF6366F1), // Celestial Indigo
-          brightness: Brightness.dark,
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: themeModeNotifier,
+      builder: (context, currentMode, _) {
+        return MaterialApp(
+          title: 'AetherDrop',
+          debugShowCheckedModeBanner: false,
+          themeMode: currentMode,
+          theme: _buildLightTheme(),
+          darkTheme: _buildDarkTheme(),
+          home: const AetherDropHomeScreen(),
+        );
+      },
+    );
+  }
+
+  static ThemeData _buildLightTheme() {
+    return ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.light,
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xFF4F46E5), // Rich Indigo
+        brightness: Brightness.light,
+        surface: Colors.white,
+      ),
+      scaffoldBackgroundColor: const Color(0xFFF8FAFC), // Slate 50
+      appBarTheme: const AppBarTheme(
+        backgroundColor: Color(0xFFF8FAFC),
+        foregroundColor: Color(0xFF0F172A),
+        elevation: 0,
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        showCloseIcon: true,
+        closeIconColor: Colors.white,
+        dismissDirection: DismissDirection.horizontal,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: Color(0xFF4F46E5), width: 1.5),
         ),
-        scaffoldBackgroundColor: const Color(0xFF0F172A), // Deep Slate
-        cardTheme: CardThemeData(
-          color: const Color(0xFF1E293B),
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: const BorderSide(color: Color(0xFF334155), width: 1),
-          ),
+        backgroundColor: const Color(0xFF0F172A),
+        contentTextStyle: const TextStyle(
+          color: Colors.white,
+          fontSize: 14,
+          fontWeight: FontWeight.w600,
+        ),
+        actionTextColor: const Color(0xFF818CF8),
+      ),
+      cardTheme: CardThemeData(
+        color: Colors.white,
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: Color(0xFFE2E8F0), width: 1.2),
         ),
       ),
-      home: const AetherDropHomeScreen(),
+      navigationBarTheme: const NavigationBarThemeData(
+        backgroundColor: Colors.white,
+        indicatorColor: Color(0xFFE0E7FF),
+        elevation: 2,
+      ),
+    );
+  }
+
+  static ThemeData _buildDarkTheme() {
+    return ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.dark,
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xFF6366F1), // Celestial Indigo
+        brightness: Brightness.dark,
+      ),
+      scaffoldBackgroundColor: const Color(0xFF0F172A), // Deep Slate
+      appBarTheme: const AppBarTheme(
+        backgroundColor: Color(0xFF0F172A),
+        foregroundColor: Colors.white,
+        elevation: 0,
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        showCloseIcon: true,
+        closeIconColor: Colors.white,
+        dismissDirection: DismissDirection.horizontal,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: Color(0xFF6366F1), width: 1.5),
+        ),
+        backgroundColor: const Color(0xFF1E293B),
+        contentTextStyle: const TextStyle(
+          color: Colors.white,
+          fontSize: 14,
+          fontWeight: FontWeight.w600,
+        ),
+        actionTextColor: const Color(0xFF818CF8),
+      ),
+      cardTheme: CardThemeData(
+        color: const Color(0xFF1E293B),
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: Color(0xFF334155), width: 1),
+        ),
+      ),
+      navigationBarTheme: const NavigationBarThemeData(
+        backgroundColor: Color(0xFF0F172A),
+        indicatorColor: Color(0xFF312E81),
+      ),
     );
   }
 }
@@ -84,9 +177,150 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
 
   final List<SharedFileMetadata> _selectedFiles = [];
   final TextEditingController _textShareController = TextEditingController();
-  final List<String> _receivedMessages = [];
+  final List<ReceivedItem> _receivedItems = [];
   WebRtcConnectionState _rtcState = WebRtcConnectionState.disconnected;
   List<Device> _discoveredLanPeers = [];
+
+  static const _shareChannel = MethodChannel('app.aetherdrop/share_intent');
+
+  void _initShareIntentReceiver() {
+    if (kIsWeb || !Platform.isAndroid) return;
+
+    _shareChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onSharedData') {
+        final data = call.arguments;
+        if (data is Map) {
+          _handleIncomingSharedData(Map<String, dynamic>.from(data));
+        }
+      }
+    });
+
+    _checkInitialShareIntent();
+  }
+
+  Future<void> _checkInitialShareIntent() async {
+    try {
+      final dynamic data = await _shareChannel.invokeMethod('getInitialSharedData');
+      if (data != null && data is Map) {
+        _handleIncomingSharedData(Map<String, dynamic>.from(data));
+      }
+    } catch (e) {
+      debugPrint('[ShareIntent] Error getting initial share data: $e');
+    }
+  }
+
+  void _handleIncomingSharedData(Map<String, dynamic> data) {
+    final rawFiles = data['files'] as List<dynamic>?;
+    final text = data['text'] as String?;
+
+    bool hasChanges = false;
+    int filesAdded = 0;
+
+    if (rawFiles != null && rawFiles.isNotEmpty) {
+      final List<SharedFileMetadata> staged = [];
+      for (final raw in rawFiles) {
+        if (raw is Map) {
+          final path = raw['path'] as String?;
+          final name = raw['name'] as String? ?? 'shared_file';
+          final size = (raw['size'] as num?)?.toInt() ?? 0;
+          final mimeType = raw['mimeType'] as String? ?? 'application/octet-stream';
+
+          if (path != null && path.isNotEmpty) {
+            if (!_selectedFiles.any((f) => f.localPath == path)) {
+              staged.add(
+                SharedFileMetadata(
+                  id: '${DateTime.now().microsecondsSinceEpoch}_$filesAdded',
+                  name: name,
+                  size: size,
+                  mimeType: mimeType,
+                  localPath: path,
+                ),
+              );
+              filesAdded++;
+            }
+          }
+        }
+      }
+
+      if (staged.isNotEmpty) {
+        setState(() {
+          _selectedFiles.addAll(staged);
+          _selectedIndex = 0;
+        });
+        hasChanges = true;
+      }
+    }
+
+    if (text != null && text.trim().isNotEmpty) {
+      setState(() {
+        if (_textShareController.text.trim().isNotEmpty) {
+          if (!_textShareController.text.contains(text.trim())) {
+            _textShareController.text = '${_textShareController.text.trim()}\n${text.trim()}';
+          }
+        } else {
+          _textShareController.text = text.trim();
+        }
+        _selectedIndex = 0;
+      });
+      hasChanges = true;
+    }
+
+    if (hasChanges && mounted) {
+      if (filesAdded > 0 && text != null && text.trim().isNotEmpty) {
+        _showNotification('$filesAdded file(s) and text staged for sending');
+      } else if (filesAdded > 0) {
+        _showNotification('$filesAdded file(s) staged from external app');
+      } else if (text != null && text.trim().isNotEmpty) {
+        _showNotification('Text staged from external app');
+      }
+    }
+  }
+
+  void _showNotification(String message, {SnackBarAction? action}) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final primaryColor = Theme.of(context).colorScheme.primary;
+
+    messenger.clearSnackBars();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          message,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        duration: const Duration(seconds: 3),
+        showCloseIcon: true,
+        closeIconColor: Colors.white,
+        backgroundColor: isDark ? const Color(0xFF1E293B) : const Color(0xFF0F172A),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: primaryColor, width: 1.5),
+        ),
+        action: action,
+      ),
+    );
+  }
+
+  Future<void> _openUrl(String urlString) async {
+    final uri = Uri.tryParse(urlString);
+    if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
+      try {
+        final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+        if (!launched && mounted) {
+          _showNotification('Could not open link: $urlString');
+        }
+      } catch (e) {
+        if (mounted) {
+          _showNotification('Error opening link: $e');
+        }
+      }
+    }
+  }
 
   Future<List<String>> _getLocalIpAddresses() async {
     if (kIsWeb) return [];
@@ -131,6 +365,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   @override
   void initState() {
     super.initState();
+    _initShareIntentReceiver();
     _pairingService = PairingService(cryptoService: _cryptoService);
     _adHocPin = _pairingService.generateAdHocPin();
     _transferManager.sessionStream.listen((_) {
@@ -194,18 +429,25 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           if (_currentDownloadDir.isNotEmpty) return _currentDownloadDir;
           return await _getDefaultDownloadPath();
         },
+        reciprocalPayloadProvider: () async {
+          return await _pairingService.createSignedPairingPayload(
+            localDevice: _localDevice,
+            keyBundle: _keyBundle!,
+          );
+        },
         onPairHandshake: (payload) async {
           final verified = await _pairingService.verifyAndExtractDevice(payload);
           if (verified != null) {
+            final alreadyTrusted = _trustedDevices.any((d) => d.id == verified.id);
             await _keychainService.addTrustedDevice(verified);
             final updated = await _keychainService.getTrustedDevices();
             if (mounted) {
               setState(() => _trustedDevices = updated);
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('Automatically paired reciprocally with ${verified.alias}!')),
-              );
+              if (!alreadyTrusted) {
+                _showNotification('Paired with ${verified.alias}!');
+              }
             }
-            return true;
+            return !alreadyTrusted;
           }
           return false;
         },
@@ -233,24 +475,33 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           );
           _transferManager.complete();
           if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text('Saved: $fileName\nLocation: $savedPath'),
-                duration: const Duration(seconds: 4),
-              ),
+            final item = ReceivedItem(
+              id: 'file_${DateTime.now().millisecondsSinceEpoch}',
+              senderAlias: 'Peer',
+              content: savedPath,
+              fileName: fileName,
+              fileSize: totalBytes,
+              type: ReceivedItemType.file,
             );
+            setState(() => _receivedItems.insert(0, item));
+            _showNotification('Saved: $fileName\nLocation: $savedPath');
           }
         },
         onTextReceived: (senderAlias, text) {
           if (mounted) {
-            setState(() => _receivedMessages.insert(0, '$senderAlias: $text'));
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text('$senderAlias: $text'),
-                action: SnackBarAction(
-                  label: 'Copy',
-                  onPressed: () => Clipboard.setData(ClipboardData(text: text)),
-                ),
+            final hasUrl = ReceivedItem.extractUrl(text) != null;
+            final item = ReceivedItem(
+              id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
+              senderAlias: senderAlias,
+              content: text,
+              type: hasUrl ? ReceivedItemType.link : ReceivedItemType.text,
+            );
+            setState(() => _receivedItems.insert(0, item));
+            _showNotification(
+              '$senderAlias: $text',
+              action: SnackBarAction(
+                label: 'Copy',
+                onPressed: () => Clipboard.setData(ClipboardData(text: text)),
               ),
             );
           }
@@ -258,6 +509,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       );
       await router.initialize();
       _smartRouter = router;
+      router.listenToPin(_adHocPin);
 
       router.nearbyDevicesStream.listen((peers) {
         if (mounted) setState(() => _discoveredLanPeers = peers);
@@ -273,14 +525,19 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
 
       _webRtcService.receivedTextStream.listen((text) {
         if (mounted) {
-          setState(() => _receivedMessages.insert(0, text));
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Received: $text'),
-              action: SnackBarAction(
-                label: 'Copy',
-                onPressed: () => Clipboard.setData(ClipboardData(text: text)),
-              ),
+          final hasUrl = ReceivedItem.extractUrl(text) != null;
+          final item = ReceivedItem(
+            id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
+            senderAlias: 'Remote Peer',
+            content: text,
+            type: hasUrl ? ReceivedItemType.link : ReceivedItemType.text,
+          );
+          setState(() => _receivedItems.insert(0, item));
+          _showNotification(
+            'Received: $text',
+            action: SnackBarAction(
+              label: 'Copy',
+              onPressed: () => Clipboard.setData(ClipboardData(text: text)),
             ),
           );
         }
@@ -328,16 +585,12 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     final textToSend = _textShareController.text.trim();
 
     if (_selectedFiles.isEmpty && textToSend.isEmpty) {
-      messenger.showSnackBar(
-        const SnackBar(content: Text('Select files or enter text to send!')),
-      );
+      _showNotification('Select files or enter text to send!');
       return;
     }
 
     if (_smartRouter == null) {
-      messenger.showSnackBar(
-        const SnackBar(content: Text('Router initializing, please wait...')),
-      );
+      _showNotification('Router initializing, please wait...');
       return;
     }
 
@@ -389,19 +642,13 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           speedBytesPerSec: 0,
         );
         _transferManager.complete();
-        messenger.showSnackBar(
-          SnackBar(content: Text('Transferred ${_selectedFiles.length} files to ${target.alias}!')),
-        );
+        _showNotification('Transferred ${_selectedFiles.length} files to ${target.alias}!');
         setState(() => _selectedFiles.clear());
       } else if (_transferManager.isCancelled) {
-        messenger.showSnackBar(
-          const SnackBar(content: Text('Transfer cancelled.')),
-        );
+        _showNotification('Transfer cancelled.');
       } else {
         _transferManager.fail('Transfer failed. Ensure ${target.alias} is reachable.');
-        messenger.showSnackBar(
-          SnackBar(content: Text('Failed to transfer files to ${target.alias}!')),
-        );
+        _showNotification('Failed to transfer files to ${target.alias}!');
       }
     } else {
       // Send quick text/link
@@ -411,25 +658,313 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           text: textToSend,
         );
         final routeLabel = usedRoute == TransferRoute.lanDirect ? 'Direct Wi-Fi' : 'WebRTC WAN';
-        messenger.showSnackBar(
-          SnackBar(content: Text('Sent to ${target.alias} via $routeLabel!')),
-        );
+        _showNotification('Sent to ${target.alias} via $routeLabel!');
         _textShareController.clear();
       } catch (e) {
-        messenger.showSnackBar(
-          SnackBar(content: Text('Transfer failed: $e')),
-        );
+        _showNotification('Transfer failed: $e');
       }
     }
   }
 
+  Future<void> _beamText() async {
+    HapticFeedback.lightImpact();
+    final textToSend = _textShareController.text.trim();
+    if (textToSend.isEmpty) {
+      _showNotification('Please enter or paste text to beam!');
+      return;
+    }
+
+    // 1. If WebRTC is already connected, beam immediately over WebRTC
+    if (_webRtcService.isConnected) {
+      try {
+        await _webRtcService.sendText(textToSend);
+        _textShareController.clear();
+        _showNotification('Beam dispatched via WebRTC!');
+        return;
+      } catch (_) {}
+    }
+
+    if (_smartRouter == null) {
+      _showNotification('Router initializing, please wait...');
+      return;
+    }
+
+    // 2. Gather available devices (nearby LAN peers + trusted mesh devices)
+    final deviceMap = <String, Device>{};
+    for (final dev in _discoveredLanPeers) {
+      deviceMap[dev.id] = dev;
+    }
+    for (final dev in _trustedDevices) {
+      deviceMap[dev.id] = dev;
+    }
+    final allDevices = deviceMap.values.toList();
+
+    // Case A: Exactly 1 device available -> Beam directly to it!
+    if (allDevices.length == 1) {
+      final target = allDevices.first;
+      try {
+        final usedRoute = await _smartRouter!.sendText(
+          targetDevice: target,
+          text: textToSend,
+        );
+        _textShareController.clear();
+        final routeLabel = usedRoute == TransferRoute.lanDirect ? 'Direct Wi-Fi' : 'WebRTC WAN';
+        _showNotification('Beamed to ${target.alias} via $routeLabel!');
+      } catch (e) {
+        _showNotification('Beam failed: $e');
+      }
+      return;
+    }
+
+    // Case B: Multiple devices available -> Show quick selector modal
+    if (allDevices.length > 1) {
+      showModalBottomSheet(
+        context: context,
+        backgroundColor: Theme.of(context).colorScheme.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (sheetContext) => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Select Destination Device',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Choose which device to beam this text or link to:',
+                style: TextStyle(color: Colors.grey, fontSize: 12),
+              ),
+              const SizedBox(height: 16),
+              ...allDevices.map(
+                (dev) => ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: CircleAvatar(
+                    backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
+                    child: Icon(_getPlatformIcon(dev.platform), size: 20),
+                  ),
+                  title: Text(dev.alias, style: const TextStyle(fontWeight: FontWeight.bold)),
+                  subtitle: Text(
+                    dev.lanIps.isNotEmpty ? 'LAN: ${dev.lanIps.first}' : 'Trusted Peer',
+                    style: const TextStyle(fontSize: 11, color: Colors.grey),
+                  ),
+                  trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 14),
+                  onTap: () async {
+                    Navigator.pop(sheetContext);
+                    try {
+                      final usedRoute = await _smartRouter!.sendText(
+                        targetDevice: dev,
+                        text: textToSend,
+                      );
+                      _textShareController.clear();
+                      final routeLabel = usedRoute == TransferRoute.lanDirect ? 'Direct Wi-Fi' : 'WebRTC WAN';
+                      _showNotification('Beamed to ${dev.alias} via $routeLabel!');
+                    } catch (e) {
+                      _showNotification('Beam failed: $e');
+                    }
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      return;
+    }
+
+    // Case C: No devices detected yet -> Prompt to connect
+    showDialog(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: Theme.of(context).colorScheme.surface,
+        title: const Text('No Recipient Connected'),
+        content: const Text(
+          'No nearby or trusted device is connected yet.\n\nConnect to your peer using "Connect IP", "Pair Device", or tap Send next to a device once detected.',
+          style: TextStyle(fontSize: 13, color: Colors.grey),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('OK'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.pop(dialogContext);
+              _showDirectIpConnectDialog();
+            },
+            child: const Text('Connect by IP'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _sendToPin(String pin) async {
+    final cleanPin = pin.replaceAll(RegExp(r'\s+|-'), '');
+
+    if (_selectedFiles.isEmpty) {
+      _showNotification('Please select files to send first!');
+      return;
+    }
+
+    if (_smartRouter == null) {
+      _showNotification('Router initializing, please wait...');
+      return;
+    }
+
+    final dummyPeer = Device(
+      id: 'pin_$cleanPin',
+      alias: 'Remote Receiver (PIN $pin)',
+      platform: DevicePlatform.unknown,
+      lastSeen: DateTime.now(),
+    );
+
+    final sessionId = 'pin_tx_${DateTime.now().millisecondsSinceEpoch}';
+    _transferManager.startSession(
+      peer: dummyPeer,
+      isSender: true,
+      route: TransferRoute.wanWebRTC,
+      files: List.from(_selectedFiles),
+    );
+
+    _showNotification('Connecting to PIN $pin via WebRTC Signaling Relay...');
+
+    final totalBytes = _selectedFiles.fold<int>(0, (sum, f) => sum + f.size);
+    int totalSentSoFar = 0;
+    bool allSucceeded = true;
+
+    for (final file in _selectedFiles) {
+      if (_transferManager.isCancelled) break;
+      int fileSent = 0;
+      final success = await _smartRouter!.streamFileToPin(
+        pin: cleanPin,
+        file: file,
+        sessionId: sessionId,
+        onProgress: (sentBytes) {
+          fileSent = sentBytes;
+          final overallSent = totalSentSoFar + fileSent;
+          final pct = totalBytes > 0 ? (overallSent / totalBytes).clamp(0.0, 1.0) : 1.0;
+          _transferManager.updateProgress(
+            bytesTransferred: overallSent,
+            progressPercent: pct,
+            speedBytesPerSec: 0,
+          );
+        },
+      );
+      if (!success) {
+        allSucceeded = false;
+        break;
+      }
+      totalSentSoFar += file.size;
+    }
+
+    if (allSucceeded && !_transferManager.isCancelled) {
+      _transferManager.updateProgress(
+        bytesTransferred: totalBytes,
+        progressPercent: 1.0,
+        speedBytesPerSec: 0,
+      );
+      _transferManager.complete();
+      _showNotification('Transferred ${_selectedFiles.length} files to Receiver via Internet!');
+      setState(() => _selectedFiles.clear());
+    } else if (_transferManager.isCancelled) {
+      _showNotification('Transfer cancelled.');
+    } else {
+      _transferManager.fail('Could not connect to PIN $pin. Ensure receiver is ready.');
+      _showNotification('Transfer to PIN $pin failed. Verify PIN and ensure receiver is open.');
+    }
+  }
+
+  void _showSendByPinDialog() async {
+    if (_selectedFiles.isEmpty) {
+      _showNotification('Please select files to send first!');
+      await _pickFiles();
+      if (_selectedFiles.isEmpty) return;
+    }
+
+    if (!mounted) return;
+    final pinController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: Theme.of(context).colorScheme.surface,
+        title: const Text('Send via 6-Digit PIN'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Enter the 6-digit PIN displayed on the receiver device (e.g. 117 - 977 or 117977 - spaces/hyphens are ignored):',
+              style: TextStyle(color: Colors.grey, fontSize: 13),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: pinController,
+              decoration: const InputDecoration(
+                labelText: '6-Digit Receiver PIN',
+                hintText: 'e.g. 117 - 977 or 117977',
+                border: OutlineInputBorder(),
+              ),
+              keyboardType: TextInputType.number,
+              style: const TextStyle(fontSize: 20, letterSpacing: 2, fontWeight: FontWeight.bold),
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.send_rounded, size: 16),
+            label: const Text('Connect & Send'),
+            onPressed: () {
+              final pin = pinController.text.trim();
+              if (pin.isNotEmpty) {
+                Navigator.pop(context);
+                _sendToPin(pin);
+              }
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _handlePairingToken(String token) async {
+    final cleanInput = token.replaceAll(RegExp(r'\s+|-'), '');
+
+    // Allow instant pairing via the 6-digit PIN over the internet
+    if (RegExp(r'^\d{6}$').hasMatch(cleanInput)) {
+      if (mounted) {
+        _showNotification('Connecting to PIN $token via Internet signaling...');
+      }
+      if (_keyBundle != null && _smartRouter != null) {
+        final myPayload = await _pairingService.createSignedPairingPayload(
+          localDevice: _localDevice,
+          keyBundle: _keyBundle!,
+        );
+        _smartRouter!.listenToPin(cleanInput);
+        final sent = await _smartRouter!.sendPairingPayloadToPin(
+          pin: cleanInput,
+          payload: myPayload,
+        );
+        if (sent && mounted) {
+          _showNotification('Pairing request sent to remote device via PIN!');
+        }
+      }
+      return;
+    }
+
     final parsed = PairingPayload.fromBase64String(token.trim());
     if (parsed == null) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Invalid pairing token!')),
-        );
+        _showNotification('Invalid pairing token or PIN! Enter 6 digits or full token.');
       }
       return;
     }
@@ -437,9 +972,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     final verifiedDevice = await _pairingService.verifyAndExtractDevice(parsed);
     if (verifiedDevice == null) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Token signature verification failed!')),
-        );
+        _showNotification('Token signature verification failed!');
       }
       return;
     }
@@ -467,9 +1000,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     }
 
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Paired with ${verifiedDevice.alias}!')),
-      );
+      _showNotification('Paired with ${verifiedDevice.alias}!');
     }
   }
 
@@ -487,7 +1018,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF1E293B),
+      backgroundColor: Theme.of(context).colorScheme.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
@@ -550,9 +1081,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                       label: const Text('Copy Pairing Token'),
                       onPressed: () {
                         Clipboard.setData(ClipboardData(text: qrData));
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Pairing token copied!')),
-                        );
+                        _showNotification('Pairing token copied!');
                       },
                     ),
                     ElevatedButton.icon(
@@ -582,7 +1111,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                 const Align(
                   alignment: Alignment.centerLeft,
                   child: Text(
-                    'Or Enter Peer Pairing Token:',
+                    'Or Enter Peer 6-Digit PIN or Token:',
                     style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                   ),
                 ),
@@ -593,7 +1122,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                       child: TextField(
                         controller: tokenInputController,
                         decoration: const InputDecoration(
-                          hintText: 'Paste base64 pairing token...',
+                          hintText: 'Enter 6-digit PIN (e.g. 117977)',
                           border: OutlineInputBorder(),
                           isDense: true,
                         ),
@@ -633,7 +1162,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF1E293B),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         title: Text('Safety Number: ${device.alias}'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -646,7 +1175,9 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               decoration: BoxDecoration(
-                color: const Color(0xFF0F172A),
+                color: Theme.of(context).brightness == Brightness.dark
+                    ? const Color(0xFF0F172A)
+                    : const Color(0xFFF1F5F9),
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(color: Theme.of(context).colorScheme.primary),
               ),
@@ -676,39 +1207,71 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     final isPaused = session.status == TransferStatus.paused;
     final isCompleted = session.status == TransferStatus.completed;
     final isFailed = session.status == TransferStatus.failed;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final primaryColor = Theme.of(context).colorScheme.primary;
     final routeLabel = session.route == TransferRoute.lanDirect ? 'Direct Wi-Fi (LAN)' : 'WebRTC WAN (Internet)';
 
     final sentMb = (session.transferredBytes / 1024 / 1024).toStringAsFixed(1);
     final totalMb = (session.totalBytes / 1024 / 1024).toStringAsFixed(1);
     final speedMb = (session.transferSpeedBytesPerSec / 1024 / 1024).toStringAsFixed(1);
 
+    String etaText = '';
+    if (!isCompleted && !isFailed && session.transferSpeedBytesPerSec > 0 && session.totalBytes > session.transferredBytes) {
+      final remainingBytes = session.totalBytes - session.transferredBytes;
+      final seconds = (remainingBytes / session.transferSpeedBytesPerSec).ceil();
+      if (seconds < 60) {
+        etaText = ' • ETA: ${seconds}s';
+      } else {
+        final mins = (seconds / 60).floor();
+        etaText = ' • ETA: ${mins}m ${seconds % 60}s';
+      }
+    }
+
     return Container(
       width: double.infinity,
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
+        color: Theme.of(context).cardTheme.color ?? Theme.of(context).colorScheme.surface,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
           color: isCompleted
               ? Colors.greenAccent
-              : (isFailed ? Colors.redAccent : Theme.of(context).colorScheme.primary),
+              : (isFailed ? Colors.redAccent : primaryColor),
           width: 1.5,
         ),
+        boxShadow: [
+          BoxShadow(
+            color: (isCompleted ? Colors.greenAccent : primaryColor).withValues(alpha: isDark ? 0.15 : 0.08),
+            blurRadius: 16,
+            offset: const Offset(0, 4),
+          ),
+        ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Icon(
-                isCompleted
-                    ? Icons.check_circle_rounded
-                    : (isFailed ? Icons.error_outline_rounded : Icons.sync_rounded),
-                color: isCompleted
-                    ? Colors.greenAccent
-                    : (isFailed ? Colors.redAccent : Colors.amberAccent),
-                size: 22,
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: (isCompleted
+                          ? Colors.greenAccent
+                          : (isFailed ? Colors.redAccent : Colors.amberAccent))
+                      .withValues(alpha: 0.15),
+                ),
+                child: Icon(
+                  isCompleted
+                      ? Icons.check_circle_rounded
+                      : (isFailed ? Icons.error_outline_rounded : Icons.sync_rounded),
+                  color: isCompleted
+                      ? Colors.greenAccent
+                      : (isFailed ? Colors.redAccent : Colors.amberAccent),
+                  size: 20,
+                ),
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -722,10 +1285,50 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                               ? 'Sending to ${session.peerAlias} ($routeLabel)'
                               : 'Receiving from ${session.peerAlias} ($routeLabel)'),
                       style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    Text(
-                      '$sentMb MB / $totalMb MB • $speedMb MB/s (${(session.progressPercent * 100).toStringAsFixed(0)}%)',
-                      style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: isCompleted
+                                ? Colors.green.withValues(alpha: 0.15)
+                                : primaryColor.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.bolt_rounded,
+                                size: 12,
+                                color: isCompleted ? Colors.greenAccent : primaryColor,
+                              ),
+                              const SizedBox(width: 2),
+                              Text(
+                                isCompleted ? 'Complete' : '$speedMb MB/s',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                  color: isCompleted ? Colors.greenAccent : primaryColor,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '$sentMb MB / $totalMb MB$etaText',
+                            style: const TextStyle(fontSize: 11, color: Colors.grey),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -735,6 +1338,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                   icon: Icon(isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded, size: 20),
                   tooltip: isPaused ? 'Resume' : 'Pause',
                   onPressed: () {
+                    HapticFeedback.lightImpact();
                     if (isPaused) {
                       _transferManager.resume();
                     } else {
@@ -745,11 +1349,17 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                 IconButton(
                   icon: const Icon(Icons.close_rounded, size: 20, color: Colors.redAccent),
                   tooltip: 'Cancel',
-                  onPressed: () => _transferManager.cancel(),
+                  onPressed: () {
+                    HapticFeedback.lightImpact();
+                    _transferManager.cancel();
+                  },
                 ),
               ] else ...[
                 TextButton(
-                  onPressed: () => _transferManager.clearSession(),
+                  onPressed: () {
+                    HapticFeedback.lightImpact();
+                    _transferManager.clearSession();
+                  },
                   child: const Text('Dismiss'),
                 ),
               ],
@@ -761,9 +1371,11 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
             child: LinearProgressIndicator(
               value: session.progressPercent,
               minHeight: 6,
-              backgroundColor: const Color(0xFF0F172A),
+              backgroundColor: isDark
+                  ? const Color(0xFF0F172A)
+                  : const Color(0xFFE2E8F0),
               valueColor: AlwaysStoppedAnimation<Color>(
-                isCompleted ? Colors.greenAccent : Theme.of(context).colorScheme.primary,
+                isCompleted ? Colors.greenAccent : primaryColor,
               ),
             ),
           ),
@@ -775,45 +1387,84 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   @override
   Widget build(BuildContext context) {
     final isDesktop = MediaQuery.of(context).size.width >= 768;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     _discoveredLanPeers = _smartRouter?.nearbyLanDevices ?? [];
 
     return Scaffold(
-      appBar: AppBar(
-        backgroundColor: const Color(0xFF0F172A),
-        title: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(8),
+      appBar: PreferredSize(
+        preferredSize: const Size.fromHeight(kToolbarHeight),
+        child: ClipRect(
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+            child: Container(
               decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(10),
+                color: Theme.of(context).scaffoldBackgroundColor.withValues(alpha: isDark ? 0.82 : 0.88),
+                border: Border(
+                  bottom: BorderSide(
+                    color: (isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0)).withValues(alpha: 0.6),
+                    width: 1,
+                  ),
+                ),
               ),
-              child: Icon(
-                Icons.cyclone_rounded,
-                color: Theme.of(context).colorScheme.primary,
-                size: 24,
+              child: AppBar(
+                backgroundColor: Colors.transparent,
+                elevation: 0,
+                scrolledUnderElevation: 0,
+                title: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          colors: [
+                            Color(0xFF6366F1),
+                            Color(0xFF38BDF8),
+                          ],
+                        ),
+                        borderRadius: BorderRadius.circular(10),
+                        boxShadow: [
+                          BoxShadow(
+                            color: const Color(0xFF6366F1).withValues(alpha: 0.35),
+                            blurRadius: 8,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
+                      ),
+                      child: const Icon(
+                        Icons.cyclone_rounded,
+                        color: Colors.white,
+                        size: 20,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text(
+                            'AetherDrop',
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                          ),
+                          Text(
+                            _localDevice.alias,
+                            style: const TextStyle(fontSize: 11, color: Colors.grey),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                actions: [
+                  _buildConnectionBadge(),
+                  const SizedBox(width: 16),
+                ],
               ),
             ),
-            const SizedBox(width: 12),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'AetherDrop',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
-                ),
-                Text(
-                  _localDevice.alias,
-                  style: const TextStyle(fontSize: 11, color: Colors.grey),
-                ),
-              ],
-            ),
-          ],
+          ),
         ),
-        actions: [
-          _buildConnectionBadge(),
-          const SizedBox(width: 16),
-        ],
       ),
       body: Column(
         children: [
@@ -824,9 +1475,12 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
               children: [
                 if (isDesktop)
                   NavigationRail(
-                    backgroundColor: const Color(0xFF0F172A),
+                    backgroundColor: Theme.of(context).scaffoldBackgroundColor,
                     selectedIndex: _selectedIndex,
-                    onDestinationSelected: (index) => setState(() => _selectedIndex = index),
+                    onDestinationSelected: (index) {
+                      HapticFeedback.selectionClick();
+                      setState(() => _selectedIndex = index);
+                    },
                     labelType: NavigationRailLabelType.all,
                     destinations: const [
                       NavigationRailDestination(
@@ -869,15 +1523,36 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       ),
       bottomNavigationBar: isDesktop
           ? null
-          : NavigationBar(
-              selectedIndex: _selectedIndex,
-              onDestinationSelected: (index) => setState(() => _selectedIndex = index),
-              destinations: const [
-                NavigationDestination(icon: Icon(Icons.send_rounded), label: 'Send'),
-                NavigationDestination(icon: Icon(Icons.download_rounded), label: 'Receive'),
-                NavigationDestination(icon: Icon(Icons.devices_rounded), label: 'Devices'),
-                NavigationDestination(icon: Icon(Icons.settings_rounded), label: 'Settings'),
-              ],
+          : ClipRect(
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).scaffoldBackgroundColor.withValues(alpha: isDark ? 0.85 : 0.9),
+                    border: Border(
+                      top: BorderSide(
+                        color: (isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0)).withValues(alpha: 0.6),
+                        width: 1,
+                      ),
+                    ),
+                  ),
+                  child: NavigationBar(
+                    backgroundColor: Colors.transparent,
+                    elevation: 0,
+                    selectedIndex: _selectedIndex,
+                    onDestinationSelected: (index) {
+                      HapticFeedback.selectionClick();
+                      setState(() => _selectedIndex = index);
+                    },
+                    destinations: const [
+                      NavigationDestination(icon: Icon(Icons.send_rounded), label: 'Send'),
+                      NavigationDestination(icon: Icon(Icons.download_rounded), label: 'Receive'),
+                      NavigationDestination(icon: Icon(Icons.devices_rounded), label: 'Devices'),
+                      NavigationDestination(icon: Icon(Icons.settings_rounded), label: 'Settings'),
+                    ],
+                  ),
+                ),
+              ),
             ),
     );
   }
@@ -930,7 +1605,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF1E293B),
+        backgroundColor: Theme.of(context).colorScheme.surface,
         title: const Text('Connect by IP Address'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -962,19 +1637,12 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
               final ip = ipController.text.trim();
               if (ip.isNotEmpty) {
                 Navigator.pop(context);
-                final messenger = ScaffoldMessenger.of(context);
-                messenger.showSnackBar(
-                  SnackBar(content: Text('Connecting to $ip:53317...')),
-                );
+                _showNotification('Connecting to $ip:53317...');
                 final dev = await _smartRouter?.probeAndConnectIp(ip);
                 if (dev != null) {
-                  messenger.showSnackBar(
-                    SnackBar(content: Text('Connected to ${dev.alias} at $ip!')),
-                  );
+                  _showNotification('Connected to ${dev.alias} at $ip!');
                 } else {
-                  messenger.showSnackBar(
-                    SnackBar(content: Text('Could not reach device at $ip:53317. Verify the IP and ensure AetherDrop is open.')),
-                  );
+                  _showNotification('Could not reach device at $ip:53317. Verify IP and ensure AetherDrop is open.');
                 }
               }
             },
@@ -986,8 +1654,11 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   }
 
   Widget _buildSendView() {
+    final isDesktop = MediaQuery.of(context).size.width >= 768;
+    final hPad = isDesktop ? 24.0 : 16.0;
+
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 80),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1039,7 +1710,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                               padding: const EdgeInsets.symmetric(horizontal: 8),
                             ),
                             icon: const Icon(Icons.add_link_rounded, size: 16),
-                            label: const Text('Connect by IP', style: TextStyle(fontSize: 12)),
+                            label: const Text('Connect IP', style: TextStyle(fontSize: 12)),
                             onPressed: _showDirectIpConnectDialog,
                           ),
                         ],
@@ -1047,20 +1718,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                     ),
                   const SizedBox(height: 12),
                   if (_discoveredLanPeers.isEmpty)
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(vertical: 20),
-                      child: const Column(
-                        children: [
-                          CircularProgressIndicator(strokeWidth: 2),
-                          SizedBox(height: 12),
-                          Text(
-                            'Scanning local network via mDNS & UDP beacon...',
-                            style: TextStyle(color: Colors.grey, fontSize: 12),
-                          ),
-                        ],
-                      ),
-                    )
+                    const RadarPulseWidget()
                   else
                     ListView.builder(
                       shrinkWrap: true,
@@ -1082,7 +1740,10 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                           trailing: ElevatedButton.icon(
                             icon: const Icon(Icons.send_rounded, size: 14),
                             label: const Text('Send'),
-                            onPressed: () => _sendToDevice(peer),
+                            onPressed: () {
+                              HapticFeedback.lightImpact();
+                              _sendToDevice(peer);
+                            },
                           ),
                         );
                       },
@@ -1093,46 +1754,138 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           ),
           const SizedBox(height: 24),
 
-          // 2. Drag and Drop Zone
+          // 2. Drag and Drop Zone with Gradient Aura
           InkWell(
-            onTap: _pickFiles,
-            borderRadius: BorderRadius.circular(16),
+            onTap: () {
+              HapticFeedback.lightImpact();
+              _pickFiles();
+            },
+            borderRadius: BorderRadius.circular(20),
             child: Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 20),
               decoration: BoxDecoration(
-                color: const Color(0xFF1E293B),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(
-                  color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.4),
-                  width: 2,
-                  style: BorderStyle.solid,
+                borderRadius: BorderRadius.circular(20),
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: Theme.of(context).brightness == Brightness.dark
+                      ? [
+                          const Color(0xFF1E293B),
+                          const Color(0xFF151F30),
+                        ]
+                      : [
+                          Colors.white,
+                          const Color(0xFFF1F5F9),
+                        ],
                 ),
+                border: Border.all(
+                  color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.5),
+                  width: 1.8,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Theme.of(context).colorScheme.primary.withValues(
+                          alpha: Theme.of(context).brightness == Brightness.dark ? 0.12 : 0.08,
+                        ),
+                    blurRadius: 20,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
               ),
               child: Column(
                 children: [
-                  Icon(
-                    Icons.cloud_upload_outlined,
-                    size: 44,
-                    color: Theme.of(context).colorScheme.primary,
+                  Container(
+                    width: 64,
+                    height: 64,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: LinearGradient(
+                        colors: [
+                          Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
+                          const Color(0xFF38BDF8).withValues(alpha: 0.15),
+                        ],
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.cloud_upload_outlined,
+                      size: 34,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
                   ),
-                  const SizedBox(height: 12),
-                  const Text(
+                  const SizedBox(height: 14),
+                  Text(
                     'Drop files here or tap to select',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? Colors.white
+                          : const Color(0xFF0F172A),
+                    ),
                   ),
                   const SizedBox(height: 6),
-                  const Text(
-                    'Unlimited size • Fast LAN HTTP/2 or WebRTC WAN',
-                    style: TextStyle(fontSize: 12, color: Colors.grey),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      '⚡ Ultra-Fast P2P • No File Size Limit',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                    ),
                   ),
                 ],
               ),
             ),
           ),
+          const SizedBox(height: 16),
+
+          // Quick Action Buttons: Add Files & Send via 6-Digit PIN
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
+                  label: const Text('Add Files'),
+                  onPressed: () {
+                    HapticFeedback.lightImpact();
+                    _pickFiles();
+                  },
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF6366F1),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    elevation: 2,
+                  ),
+                  icon: const Icon(Icons.pin_rounded, size: 18),
+                  label: const Text('Send via PIN'),
+                  onPressed: () {
+                    HapticFeedback.lightImpact();
+                    _showSendByPinDialog();
+                  },
+                ),
+              ),
+            ],
+          ),
           const SizedBox(height: 20),
 
-          // Selected Files List
+          // Selected Files List with File Badges
           if (_selectedFiles.isNotEmpty) ...[
             Text(
               'Selected Files (${_selectedFiles.length})',
@@ -1148,12 +1901,15 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                 return Card(
                   margin: const EdgeInsets.only(bottom: 8),
                   child: ListTile(
-                    leading: const Icon(Icons.insert_drive_file_outlined),
+                    leading: _buildFileTypeBadge(file.name),
                     title: Text(file.name, maxLines: 1, overflow: TextOverflow.ellipsis),
                     subtitle: Text('${(file.size / 1024 / 1024).toStringAsFixed(2)} MB'),
                     trailing: IconButton(
-                      icon: const Icon(Icons.close, size: 18),
-                      onPressed: () => setState(() => _selectedFiles.removeAt(index)),
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      onPressed: () {
+                        HapticFeedback.lightImpact();
+                        setState(() => _selectedFiles.removeAt(index));
+                      },
                     ),
                   ),
                 );
@@ -1179,34 +1935,46 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                       Expanded(
                         child: TextField(
                           controller: _textShareController,
-                          decoration: const InputDecoration(
+                          decoration: InputDecoration(
                             hintText: 'Paste a link, note, or code snippet...',
-                            border: OutlineInputBorder(),
+                            border: const OutlineInputBorder(),
                             isDense: true,
+                            suffixIcon: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (_textShareController.text.isNotEmpty)
+                                  IconButton(
+                                    icon: const Icon(Icons.clear_rounded, size: 18),
+                                    tooltip: 'Clear',
+                                    onPressed: () => setState(() => _textShareController.clear()),
+                                  ),
+                                IconButton(
+                                  icon: const Icon(Icons.content_paste_rounded, size: 18),
+                                  tooltip: 'Paste from clipboard',
+                                  onPressed: () async {
+                                    final data = await Clipboard.getData(Clipboard.kTextPlain);
+                                    if (data?.text != null && data!.text!.isNotEmpty) {
+                                      setState(() {
+                                        _textShareController.text = data.text!;
+                                      });
+                                      _showNotification('Pasted from clipboard');
+                                    }
+                                  },
+                                ),
+                              ],
+                            ),
                           ),
+                          onChanged: (_) => setState(() {}),
                         ),
                       ),
                       const SizedBox(width: 12),
                       ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        ),
                         icon: const Icon(Icons.send_rounded, size: 16),
                         label: const Text('Beam'),
-                        onPressed: () async {
-                          final textToSend = _textShareController.text.trim();
-                          if (textToSend.isNotEmpty) {
-                            final messenger = ScaffoldMessenger.of(context);
-                            try {
-                              await _webRtcService.sendText(textToSend);
-                              _textShareController.clear();
-                              messenger.showSnackBar(
-                                const SnackBar(content: Text('Beam dispatched!')),
-                              );
-                            } catch (e) {
-                              messenger.showSnackBar(
-                                SnackBar(content: Text('Not connected: $e')),
-                              );
-                            }
-                          }
-                        },
+                        onPressed: _beamText,
                       ),
                     ],
                   ),
@@ -1220,8 +1988,11 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   }
 
   Widget _buildReceiveView() {
+    final isDesktop = MediaQuery.of(context).size.width >= 768;
+    final hPad = isDesktop ? 24.0 : 16.0;
+
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 80),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1253,9 +2024,12 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                         icon: const Icon(Icons.refresh_rounded, size: 18),
                         tooltip: 'Generate new PIN',
                         onPressed: () {
+                          final newPin = _pairingService.generateAdHocPin();
                           setState(() {
-                            _adHocPin = _pairingService.generateAdHocPin();
+                            _adHocPin = newPin;
                           });
+                          _smartRouter?.stopListeningToPin();
+                          _smartRouter?.listenToPin(newPin);
                         },
                       ),
                     ],
@@ -1269,7 +2043,9 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0F172A),
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? const Color(0xFF0F172A)
+                          : const Color(0xFFF1F5F9),
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(color: Theme.of(context).colorScheme.primary),
                     ),
@@ -1289,38 +2065,194 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           const SizedBox(height: 24),
 
           // Received Messages / Links / Files
-          Text(
-            'Received Items (${_receivedMessages.length})',
-            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+          Row(
+            children: [
+              Text(
+                'Received Items (${_receivedItems.length})',
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+              ),
+              const Spacer(),
+              if (_receivedItems.isNotEmpty)
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: Colors.grey,
+                  ),
+                  icon: const Icon(Icons.clear_all_rounded, size: 16),
+                  label: const Text('Clear All', style: TextStyle(fontSize: 12)),
+                  onPressed: () {
+                    setState(() => _receivedItems.clear());
+                    _showNotification('Received items cleared');
+                  },
+                ),
+            ],
           ),
           const SizedBox(height: 12),
-          if (_receivedMessages.isEmpty)
-            const Center(
+          if (_receivedItems.isEmpty)
+            Center(
               child: Padding(
-                padding: EdgeInsets.symmetric(vertical: 40),
-                child: Text('Waiting for incoming transfers...', style: TextStyle(color: Colors.grey)),
+                padding: const EdgeInsets.symmetric(vertical: 40),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 64,
+                      height: 64,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.12),
+                      ),
+                      child: Icon(Icons.wifi_tethering_rounded, size: 32, color: Theme.of(context).colorScheme.primary),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Ready to Receive Transfers',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 15,
+                        color: Theme.of(context).brightness == Brightness.dark ? Colors.white : const Color(0xFF0F172A),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Discoverable on local Wi-Fi as "${_localDevice.alias}"\nor share the PIN above for Internet transfer',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).brightness == Brightness.dark ? const Color(0xFF94A3B8) : const Color(0xFF64748B),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             )
           else
             ListView.builder(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              itemCount: _receivedMessages.length,
+              itemCount: _receivedItems.length,
               itemBuilder: (context, index) {
-                final msg = _receivedMessages[index];
+                final item = _receivedItems[index];
                 return Card(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  child: ListTile(
-                    leading: const Icon(Icons.link_rounded),
-                    title: Text(msg),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.copy_rounded, size: 18),
-                      onPressed: () {
-                        Clipboard.setData(ClipboardData(text: msg));
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Copied to clipboard!')),
-                        );
-                      },
+                  margin: const EdgeInsets.only(bottom: 12),
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // Header line: Sender Badge + Type Icon + Timestamp
+                        Row(
+                          children: [
+                            Icon(
+                              item.isLink
+                                  ? Icons.link_rounded
+                                  : (item.type == ReceivedItemType.file
+                                      ? Icons.insert_drive_file_outlined
+                                      : Icons.chat_bubble_outline_rounded),
+                              size: 16,
+                              color: item.isLink
+                                  ? Colors.blueAccent
+                                  : (item.type == ReceivedItemType.file
+                                      ? Colors.greenAccent
+                                      : Colors.amberAccent),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              'From ${item.senderAlias}',
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.grey),
+                            ),
+                            const Spacer(),
+                            Text(
+                              DateFormat('h:mm a').format(item.timestamp),
+                              style: const TextStyle(fontSize: 11, color: Colors.grey),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+
+                        // Body Content
+                        if (item.type == ReceivedItemType.file) ...[
+                          Text(
+                            item.fileName ?? 'Received File',
+                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '${((item.fileSize ?? 0) / 1024 / 1024).toStringAsFixed(2)} MB • Saved to: ${item.content}',
+                            style: const TextStyle(fontSize: 11, color: Colors.grey),
+                          ),
+                        ] else ...[
+                          if (item.isLink && item.url != null) ...[
+                            InkWell(
+                              onTap: () => _openUrl(item.url!),
+                              borderRadius: BorderRadius.circular(6),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 2),
+                                child: Text(
+                                  item.content,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    color: Color(0xFF60A5FA),
+                                    decoration: TextDecoration.underline,
+                                    decorationColor: Color(0xFF60A5FA),
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ] else ...[
+                            SelectableText(
+                              item.content,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ],
+                        ],
+
+                        const SizedBox(height: 8),
+                        const Divider(height: 1),
+                        const SizedBox(height: 6),
+
+                        // Action Buttons: Open Link & Pure Content Copy
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            if (item.isLink && item.url != null) ...[
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  foregroundColor: Colors.blueAccent,
+                                ),
+                                icon: const Icon(Icons.open_in_browser_rounded, size: 16),
+                                label: const Text('Open Link', style: TextStyle(fontSize: 12)),
+                                onPressed: () => _openUrl(item.url!),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            TextButton.icon(
+                              style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                              icon: const Icon(Icons.copy_rounded, size: 16),
+                              label: const Text('Copy', style: TextStyle(fontSize: 12)),
+                              onPressed: () {
+                                HapticFeedback.lightImpact();
+                                Clipboard.setData(ClipboardData(text: item.content));
+                                _showNotification(
+                                  item.isLink
+                                      ? 'Link copied to clipboard!'
+                                      : 'Content copied to clipboard!',
+                                );
+                              },
+                            ),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              icon: const Icon(Icons.close_rounded, size: 16, color: Colors.grey),
+                              tooltip: 'Remove',
+                              onPressed: () {
+                                setState(() => _receivedItems.removeAt(index));
+                              },
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
                 );
@@ -1332,26 +2264,31 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   }
 
   Widget _buildDevicesView() {
+    final isDesktop = MediaQuery.of(context).size.width >= 768;
+    final hPad = isDesktop ? 24.0 : 16.0;
+
     return ListView(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 80),
       children: [
         Row(
           children: [
-            const Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Trusted Devices Mesh',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-                SizedBox(height: 4),
-                Text(
-                  'Paired with permanent E2EE keys. Send with 1 tap.',
-                  style: TextStyle(color: Colors.grey, fontSize: 12),
-                ),
-              ],
+            const Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Trusted Devices Mesh',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  ),
+                  SizedBox(height: 4),
+                  Text(
+                    'Paired with permanent E2EE keys.',
+                    style: TextStyle(color: Colors.grey, fontSize: 12),
+                  ),
+                ],
+              ),
             ),
-            const Spacer(),
+            const SizedBox(width: 8),
             ElevatedButton.icon(
               icon: const Icon(Icons.qr_code_scanner_rounded, size: 16),
               label: const Text('Pair Device'),
@@ -1396,41 +2333,78 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
             itemBuilder: (context, index) {
               final device = _trustedDevices[index];
               return Card(
-                margin: const EdgeInsets.only(bottom: 8),
-                child: ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
-                    child: Icon(_getPlatformIcon(device.platform), size: 20),
-                  ),
-                  title: Row(
+                margin: const EdgeInsets.only(bottom: 12),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(device.alias, style: const TextStyle(fontWeight: FontWeight.bold)),
-                      const SizedBox(width: 8),
-                      const Icon(Icons.verified_user_rounded, color: Colors.greenAccent, size: 16),
-                    ],
-                  ),
-                  subtitle: const Text('E2EE Trusted • Ready to receive'),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        icon: const Icon(Icons.fingerprint_rounded, size: 20),
-                        tooltip: 'Verify Safety Number',
-                        onPressed: () => _verifyFingerprint(device),
+                      Row(
+                        children: [
+                          CircleAvatar(
+                            backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
+                            child: Icon(_getPlatformIcon(device.platform), size: 20),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        device.alias,
+                                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    const Icon(Icons.verified_user_rounded, color: Colors.greenAccent, size: 16),
+                                  ],
+                                ),
+                                const SizedBox(height: 2),
+                                const Text(
+                                  'E2EE Trusted • Ready to receive',
+                                  style: TextStyle(color: Colors.greenAccent, fontSize: 12),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
-                      IconButton(
-                        icon: const Icon(Icons.delete_outline_rounded, size: 20, color: Colors.redAccent),
-                        tooltip: 'Unpair',
-                        onPressed: () async {
-                          await _keychainService.removeTrustedDevice(device.id);
-                          final updated = await _keychainService.getTrustedDevices();
-                          setState(() => _trustedDevices = updated);
-                        },
-                      ),
-                      const SizedBox(width: 4),
-                      ElevatedButton(
-                        onPressed: () => _sendToDevice(device),
-                        child: const Text('Send'),
+                      const SizedBox(height: 12),
+                      const Divider(height: 1),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          TextButton.icon(
+                            icon: const Icon(Icons.fingerprint_rounded, size: 18),
+                            label: const Text('Safety Key', style: TextStyle(fontSize: 12)),
+                            onPressed: () => _verifyFingerprint(device),
+                          ),
+                          const SizedBox(width: 4),
+                          IconButton(
+                            icon: const Icon(Icons.delete_outline_rounded, size: 20, color: Colors.redAccent),
+                            tooltip: 'Unpair',
+                            onPressed: () async {
+                              await _keychainService.removeTrustedDevice(device.id);
+                              final updated = await _keychainService.getTrustedDevices();
+                              setState(() => _trustedDevices = updated);
+                            },
+                          ),
+                          const SizedBox(width: 8),
+                          ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                            ),
+                            icon: const Icon(Icons.send_rounded, size: 14),
+                            label: const Text('Send'),
+                            onPressed: () => _sendToDevice(device),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -1443,9 +2417,97 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   }
 
   Widget _buildSettingsView() {
+    final isDesktop = MediaQuery.of(context).size.width >= 768;
+    final hPad = isDesktop ? 24.0 : 16.0;
+
     return ListView(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 80),
       children: [
+        // 1. Appearance & Theme Settings
+        const Text(
+          'Appearance & Theme',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      themeModeNotifier.value == ThemeMode.light
+                          ? Icons.light_mode_rounded
+                          : (themeModeNotifier.value == ThemeMode.dark
+                              ? Icons.dark_mode_rounded
+                              : Icons.brightness_auto_rounded),
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    const SizedBox(width: 12),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Interface Theme',
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                          ),
+                          Text(
+                            'Choose Dark, Light, or follow your Device System theme',
+                            style: TextStyle(fontSize: 12, color: Colors.grey),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: SegmentedButton<ThemeMode>(
+                    segments: const [
+                      ButtonSegment(
+                        value: ThemeMode.dark,
+                        icon: Icon(Icons.dark_mode_rounded, size: 16),
+                        label: Text('Dark'),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.light,
+                        icon: Icon(Icons.light_mode_rounded, size: 16),
+                        label: Text('Light'),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.system,
+                        icon: Icon(Icons.brightness_auto_rounded, size: 16),
+                        label: Text('System'),
+                      ),
+                    ],
+                    selected: {themeModeNotifier.value},
+                    onSelectionChanged: (newSelection) async {
+                      final selected = newSelection.first;
+                      setState(() {
+                        themeModeNotifier.value = selected;
+                      });
+                      await _keychainService.saveThemeMode(selected);
+                      _showNotification(
+                        selected == ThemeMode.light
+                            ? 'Light mode activated'
+                            : (selected == ThemeMode.dark
+                                ? 'Dark mode activated'
+                                : 'System theme mode activated'),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 24),
+
+        // 2. Network & Device Profile
         const Text(
           'Settings & Network Profile',
           style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
@@ -1463,7 +2525,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                   showDialog(
                     context: context,
                     builder: (context) => AlertDialog(
-                      backgroundColor: const Color(0xFF1E293B),
+                      backgroundColor: Theme.of(context).colorScheme.surface,
                       title: const Text('Edit Device Alias'),
                       content: TextField(
                         controller: editController,
@@ -1529,34 +2591,60 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
         ),
         const SizedBox(height: 16),
         Card(
-          child: Column(
-            children: [
-              ListTile(
-                leading: const Icon(Icons.folder_open_rounded, color: Color(0xFF6366F1)),
-                title: const Text('Save Received Files To'),
-                subtitle: Text(
-                  _currentDownloadDir.isNotEmpty ? _currentDownloadDir : 'Default Downloads Directory',
-                  style: const TextStyle(fontSize: 12),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.folder_open_rounded, color: Color(0xFF6366F1)),
+                    const SizedBox(width: 12),
+                    const Expanded(
+                      child: Text(
+                        'Save Received Files To',
+                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                      ),
+                    ),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      ),
+                      icon: const Icon(Icons.edit_location_alt_rounded, size: 16),
+                      label: const Text('Change'),
+                      onPressed: () async {
+                        final selectedPath = await FilePicker.getDirectoryPath();
+                        if (selectedPath != null && selectedPath.isNotEmpty) {
+                          await _keychainService.saveDownloadDirectory(selectedPath);
+                          if (mounted) {
+                            setState(() => _currentDownloadDir = selectedPath);
+                            _showNotification('Download location updated: $selectedPath');
+                          }
+                        }
+                      },
+                    ),
+                  ],
                 ),
-                trailing: ElevatedButton.icon(
-                  icon: const Icon(Icons.edit_location_alt_rounded, size: 16),
-                  label: const Text('Change'),
-                  onPressed: () async {
-                    final messenger = ScaffoldMessenger.of(context);
-                    final selectedPath = await FilePicker.getDirectoryPath();
-                    if (selectedPath != null && selectedPath.isNotEmpty) {
-                      await _keychainService.saveDownloadDirectory(selectedPath);
-                      if (mounted) {
-                        setState(() => _currentDownloadDir = selectedPath);
-                        messenger.showSnackBar(
-                          SnackBar(content: Text('Download location updated: $selectedPath')),
-                        );
-                      }
-                    }
-                  },
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).brightness == Brightness.dark
+                        ? const Color(0xFF0F172A)
+                        : const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    _currentDownloadDir.isNotEmpty ? _currentDownloadDir : 'Default Downloads Directory',
+                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 2,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ],
@@ -1581,4 +2669,233 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
         return Icons.devices_other_rounded;
     }
   }
+
+  Widget _buildFileTypeBadge(String fileName) {
+    final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
+    Color color;
+    IconData icon;
+
+    switch (ext) {
+      case 'pdf':
+        color = const Color(0xFFEF4444);
+        icon = Icons.picture_as_pdf_rounded;
+        break;
+      case 'jpg':
+      case 'jpeg':
+      case 'png':
+      case 'webp':
+      case 'gif':
+      case 'svg':
+        color = const Color(0xFF10B981);
+        icon = Icons.image_rounded;
+        break;
+      case 'mp4':
+      case 'mkv':
+      case 'mov':
+      case 'avi':
+        color = const Color(0xFF8B5CF6);
+        icon = Icons.videocam_rounded;
+        break;
+      case 'mp3':
+      case 'wav':
+      case 'flac':
+      case 'm4a':
+        color = const Color(0xFFF59E0B);
+        icon = Icons.music_note_rounded;
+        break;
+      case 'zip':
+      case 'rar':
+      case '7z':
+      case 'tar':
+      case 'gz':
+        color = const Color(0xFFF97316);
+        icon = Icons.folder_zip_rounded;
+        break;
+      case 'dart':
+      case 'json':
+      case 'js':
+      case 'ts':
+      case 'py':
+      case 'html':
+      case 'css':
+      case 'txt':
+      case 'md':
+        color = const Color(0xFF3B82F6);
+        icon = Icons.code_rounded;
+        break;
+      case 'apk':
+      case 'exe':
+      case 'msi':
+      case 'dmg':
+        color = const Color(0xFF06B6D4);
+        icon = Icons.android_rounded;
+        break;
+      default:
+        color = const Color(0xFF6B7280);
+        icon = Icons.insert_drive_file_rounded;
+        break;
+    }
+
+    return Container(
+      width: 44,
+      height: 44,
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withValues(alpha: 0.3)),
+      ),
+      child: Center(
+        child: Icon(icon, color: color, size: 22),
+      ),
+    );
+  }
+}
+
+class RadarPulseWidget extends StatefulWidget {
+  const RadarPulseWidget({super.key});
+
+  @override
+  State<RadarPulseWidget> createState() => _RadarPulseWidgetState();
+}
+
+class _RadarPulseWidgetState extends State<RadarPulseWidget> with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 3),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final primaryColor = Theme.of(context).colorScheme.primary;
+
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, child) {
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(vertical: 24),
+          child: Column(
+            children: [
+              SizedBox(
+                width: 140,
+                height: 140,
+                child: CustomPaint(
+                  painter: _RadarRipplePainter(
+                    progress: _controller.value,
+                    color: primaryColor,
+                    isDark: isDark,
+                  ),
+                  child: Center(
+                    child: Container(
+                      width: 54,
+                      height: 54,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: LinearGradient(
+                          colors: [
+                            primaryColor,
+                            const Color(0xFF38BDF8),
+                          ],
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: primaryColor.withValues(alpha: 0.4),
+                            blurRadius: 16,
+                            spreadRadius: 2,
+                          ),
+                        ],
+                      ),
+                      child: const Icon(
+                        Icons.radar_rounded,
+                        color: Colors.white,
+                        size: 28,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Colors.greenAccent,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.greenAccent.withValues(alpha: 0.6),
+                          blurRadius: 6,
+                          spreadRadius: 1,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    'Scanning Wi-Fi for nearby peers...',
+                    style: TextStyle(
+                      color: isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _RadarRipplePainter extends CustomPainter {
+  final double progress;
+  final Color color;
+  final bool isDark;
+
+  _RadarRipplePainter({
+    required this.progress,
+    required this.color,
+    required this.isDark,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final maxRadius = size.width / 2;
+
+    for (int i = 0; i < 3; i++) {
+      final ringProgress = (progress + (i * 0.33)) % 1.0;
+      final radius = 28.0 + (maxRadius - 28.0) * ringProgress;
+      final opacity = (1.0 - ringProgress).clamp(0.0, 1.0) * (isDark ? 0.45 : 0.35);
+
+      final paint = Paint()
+        ..color = color.withValues(alpha: opacity)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5;
+
+      canvas.drawCircle(center, radius, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _RadarRipplePainter oldDelegate) =>
+      oldDelegate.progress != progress;
 }

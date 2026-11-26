@@ -88,5 +88,12 @@ app.*.symbols
 **/web/build/
 **/web/.dart_tool
 
+# Release packages, APKs, and local binary archives
+*.apk
+*.aab
+*.zip
+/AetherDrop-Android/
+/AetherDrop-Windows/
+
 # Exceptions to ignore rules
 !/packages/flutter_tools/test/data/dart_dependencies_test/**/.packages

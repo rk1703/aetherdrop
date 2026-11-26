@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/models/device.dart';
 import '../crypto/crypto_service.dart';
@@ -13,6 +14,21 @@ class KeychainService {
   static const String _keyEd25519Public = 'aether_ed25519_public';
   static const String _keyTrustedDevices = 'aether_trusted_devices';
   static const String _keyDownloadDirectory = 'aether_download_dir';
+  static const String _keyThemeMode = 'aether_theme_mode';
+
+  Future<ThemeMode> getThemeMode() async {
+    final val = await _readSecure(_keyThemeMode);
+    if (val == 'light') return ThemeMode.light;
+    if (val == 'system') return ThemeMode.system;
+    return ThemeMode.dark; // default to dark
+  }
+
+  Future<void> saveThemeMode(ThemeMode mode) async {
+    final val = mode == ThemeMode.light
+        ? 'light'
+        : (mode == ThemeMode.system ? 'system' : 'dark');
+    await _writeSecure(_keyThemeMode, val);
+  }
 
   Future<String?> getDownloadDirectory() async {
     return _readSecure(_keyDownloadDirectory);

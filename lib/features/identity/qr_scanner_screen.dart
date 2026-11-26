@@ -12,54 +12,36 @@ class QrScannerScreen extends StatefulWidget {
   State<QrScannerScreen> createState() => _QrScannerScreenState();
 }
 
-class _QrScannerScreenState extends State<QrScannerScreen> with WidgetsBindingObserver {
+class _QrScannerScreenState extends State<QrScannerScreen> {
   final MobileScannerController _controller = MobileScannerController(
     autoStart: false,
     detectionSpeed: DetectionSpeed.normal,
     facing: CameraFacing.back,
     torchEnabled: false,
-    useNewCameraSelector: true,
+    useNewCameraSelector: false,
   );
 
-  StreamSubscription<BarcodeCapture>? _subscription;
   bool _hasScanned = false;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _subscription = _controller.barcodes.listen(_handleBarcode);
-    unawaited(_controller.start());
+    _startScanner();
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!_controller.value.isInitialized) {
-      return;
-    }
-
-    switch (state) {
-      case AppLifecycleState.detached:
-      case AppLifecycleState.hidden:
-      case AppLifecycleState.paused:
-        return;
-      case AppLifecycleState.resumed:
-        _subscription = _controller.barcodes.listen(_handleBarcode);
-        unawaited(_controller.start());
-        break;
-      case AppLifecycleState.inactive:
-        unawaited(_subscription?.cancel());
-        _subscription = null;
-        unawaited(_controller.stop());
-        break;
+  Future<void> _startScanner() async {
+    final status = await Permission.camera.request();
+    if (status.isGranted && mounted) {
+      try {
+        await _controller.start();
+      } catch (e) {
+        debugPrint('[QrScannerScreen] Camera start error: $e');
+      }
     }
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    unawaited(_subscription?.cancel());
-    _subscription = null;
     _controller.dispose();
     super.dispose();
   }
@@ -85,7 +67,7 @@ class _QrScannerScreenState extends State<QrScannerScreen> with WidgetsBindingOb
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
-        title: const Text('Scan Device QR Code'),
+        title: const Text('Scan QR Code'),
         backgroundColor: Colors.transparent,
         elevation: 0,
         actions: [

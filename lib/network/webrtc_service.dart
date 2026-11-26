@@ -1,9 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
-import '../core/protocol/packet.dart';
 import '../core/models/file_metadata.dart';
 
 enum WebRtcConnectionState {
@@ -12,6 +11,9 @@ enum WebRtcConnectionState {
   connected,
   failed,
 }
+
+typedef WebRtcProgressCallback = void Function(String sessionId, String fileName, int receivedBytes, int totalBytes);
+typedef WebRtcCompletedCallback = void Function(String sessionId, String fileName, String savedPath, int totalBytes);
 
 class WebRtcService {
   RTCPeerConnection? _peerConnection;
@@ -23,30 +25,51 @@ class WebRtcService {
   final _receivedTextController = StreamController<String>.broadcast();
   Stream<String> get receivedTextStream => _receivedTextController.stream;
 
-  final _fileChunkController = StreamController<ParsedFileChunk>.broadcast();
-  Stream<ParsedFileChunk> get fileChunkStream => _fileChunkController.stream;
-
   final _transferOfferController = StreamController<Map<String, dynamic>>.broadcast();
   Stream<Map<String, dynamic>> get transferOfferStream => _transferOfferController.stream;
 
-  // Free Google STUN Servers
+  // Callbacks for incoming WebRTC file transfers
+  WebRtcProgressCallback? onFileProgress;
+  WebRtcCompletedCallback? onFileCompleted;
+  Future<String> Function()? getDownloadDirectory;
+
+  // Active receiving file state
+  IOSink? _currentFileSink;
+  String? _currentSessionId;
+  String? _currentFileName;
+  String? _currentSavedPath;
+  int _currentFileSize = 0;
+  int _currentReceivedBytes = 0;
+
+  // ICE Candidate queue to prevent candidates dropping before remote description is set
+  final List<RTCIceCandidate> _queuedCandidates = [];
+  bool _hasRemoteDescription = false;
+
+  // Ultra-fast reliable public STUN servers (Google + Cloudflare)
   static final Map<String, dynamic> iceConfiguration = {
     'iceServers': [
       {'urls': 'stun:stun.l.google.com:19302'},
       {'urls': 'stun:stun1.l.google.com:19302'},
       {'urls': 'stun:stun2.l.google.com:19302'},
+      {'urls': 'stun:stun.cloudflare.com:3478'},
     ],
     'sdpSemantics': 'unified-plan',
   };
 
+  bool get isConnected =>
+      _dataChannel != null && _dataChannel!.state == RTCDataChannelState.RTCDataChannelOpen;
+
   Future<void> initializePeerConnection({
-    required Function(RTCSessionDescription description) onLocalDescription,
-    required Function(RTCIceCandidate candidate) onIceCandidate,
+    Function(RTCIceCandidate candidate)? onIceCandidate,
   }) async {
+    _queuedCandidates.clear();
+    _hasRemoteDescription = false;
+    await closeConnection();
+
     _peerConnection = await createPeerConnection(iceConfiguration);
 
     _peerConnection!.onIceCandidate = (candidate) {
-      if (candidate.candidate != null) {
+      if (candidate.candidate != null && onIceCandidate != null) {
         onIceCandidate(candidate);
       }
     };
@@ -60,7 +83,6 @@ class WebRtcService {
           _connectionStateController.add(WebRtcConnectionState.connected);
           break;
         case RTCPeerConnectionState.RTCPeerConnectionStateFailed:
-        case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
           _connectionStateController.add(WebRtcConnectionState.failed);
           break;
         default:
@@ -75,9 +97,8 @@ class WebRtcService {
     };
   }
 
-  /// Sender creates an SDP offer
+  /// Sender creates an SDP offer (data-channel only, no audio/video bloat)
   Future<RTCSessionDescription> createOffer() async {
-    // Create Data Channel with ordered delivery
     final dcInit = RTCDataChannelInit()
       ..ordered = true
       ..maxRetransmits = 30;
@@ -85,7 +106,10 @@ class WebRtcService {
     _dataChannel = await _peerConnection!.createDataChannel('aetherdrop-data', dcInit);
     _setupDataChannelListeners();
 
-    final offer = await _peerConnection!.createOffer();
+    final offer = await _peerConnection!.createOffer({
+      'offerToReceiveAudio': false,
+      'offerToReceiveVideo': false,
+    });
     await _peerConnection!.setLocalDescription(offer);
     return offer;
   }
@@ -93,7 +117,11 @@ class WebRtcService {
   /// Receiver creates an SDP answer from sender's offer
   Future<RTCSessionDescription> createAnswer(RTCSessionDescription offer) async {
     await _peerConnection!.setRemoteDescription(offer);
-    final answer = await _peerConnection!.createAnswer();
+    await _drainQueuedCandidates();
+    final answer = await _peerConnection!.createAnswer({
+      'offerToReceiveAudio': false,
+      'offerToReceiveVideo': false,
+    });
     await _peerConnection!.setLocalDescription(answer);
     return answer;
   }
@@ -101,11 +129,32 @@ class WebRtcService {
   /// Set remote answer (for Sender)
   Future<void> setRemoteAnswer(RTCSessionDescription answer) async {
     await _peerConnection!.setRemoteDescription(answer);
+    await _drainQueuedCandidates();
   }
 
-  /// Add incoming ICE candidate
+  /// Add incoming ICE candidate (queues until remote description is set)
   Future<void> addCandidate(RTCIceCandidate candidate) async {
-    await _peerConnection?.addCandidate(candidate);
+    if (_peerConnection == null || !_hasRemoteDescription) {
+      _queuedCandidates.add(candidate);
+      return;
+    }
+    try {
+      await _peerConnection?.addCandidate(candidate);
+    } catch (e) {
+      debugPrint('[WebRtcService] addCandidate error: $e');
+    }
+  }
+
+  Future<void> _drainQueuedCandidates() async {
+    _hasRemoteDescription = true;
+    for (final c in _queuedCandidates) {
+      try {
+        await _peerConnection?.addCandidate(c);
+      } catch (e) {
+        debugPrint('[WebRtcService] Error draining candidate: $e');
+      }
+    }
+    _queuedCandidates.clear();
   }
 
   void _setupDataChannelListeners() {
@@ -116,29 +165,152 @@ class WebRtcService {
         _connectionStateController.add(WebRtcConnectionState.connected);
       } else if (state == RTCDataChannelState.RTCDataChannelClosed) {
         _connectionStateController.add(WebRtcConnectionState.disconnected);
+        _abortCurrentFileSink();
       }
     };
 
-    _dataChannel!.onMessage = (RTCDataChannelMessage message) {
+    _dataChannel!.onMessage = (RTCDataChannelMessage message) async {
       if (message.isBinary) {
-        final parsedChunk = AetherPacket.parseFileChunkFrame(message.binary);
-        if (parsedChunk != null) {
-          _fileChunkController.add(parsedChunk);
+        // Incoming binary chunk of current file
+        if (_currentFileSink != null) {
+          _currentFileSink!.add(message.binary);
+          _currentReceivedBytes += message.binary.length;
+          onFileProgress?.call(
+            _currentSessionId ?? 'webrtc',
+            _currentFileName ?? 'file',
+            _currentReceivedBytes,
+            _currentFileSize,
+          );
         }
       } else {
         try {
           final jsonMsg = jsonDecode(message.text) as Map<String, dynamic>;
-          if (jsonMsg['type'] == 'TRANSFER_OFFER') {
+          final type = jsonMsg['type'] as String?;
+
+          if (type == 'FILE_START') {
+            await _handleIncomingFileStart(jsonMsg);
+          } else if (type == 'FILE_END') {
+            await _handleIncomingFileEnd(jsonMsg);
+          } else if (type == 'TRANSFER_OFFER') {
             _transferOfferController.add(jsonMsg);
-          } else if (jsonMsg['type'] == 'TEXT_SHARE') {
+          } else if (type == 'TEXT_SHARE') {
             _receivedTextController.add(jsonMsg['text'] as String? ?? '');
           }
         } catch (_) {
-          // Plain text fallback
           _receivedTextController.add(message.text);
         }
       }
     };
+  }
+
+  Future<void> _handleIncomingFileStart(Map<String, dynamic> msg) async {
+    await _abortCurrentFileSink();
+
+    _currentSessionId = msg['sessionId'] as String? ?? 'webrtc';
+    _currentFileName = msg['fileName'] as String? ?? 'received_file';
+    _currentFileSize = msg['fileSize'] as int? ?? 0;
+    _currentReceivedBytes = 0;
+
+    String targetDir = '';
+    if (getDownloadDirectory != null) {
+      targetDir = await getDownloadDirectory!();
+    }
+    if (targetDir.isEmpty) {
+      targetDir = Directory.current.path;
+    }
+
+    final dir = Directory(targetDir);
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+    }
+
+    var targetFile = File('${dir.path}${Platform.pathSeparator}$_currentFileName');
+    if (targetFile.existsSync()) {
+      final dotIndex = _currentFileName!.lastIndexOf('.');
+      final nameWithoutExt = dotIndex != -1 ? _currentFileName!.substring(0, dotIndex) : _currentFileName!;
+      final ext = dotIndex != -1 ? _currentFileName!.substring(dotIndex) : '';
+      int counter = 1;
+      while (targetFile.existsSync()) {
+        targetFile = File('${dir.path}${Platform.pathSeparator}$nameWithoutExt ($counter)$ext');
+        counter++;
+      }
+    }
+
+    _currentSavedPath = targetFile.path;
+    _currentFileSink = targetFile.openWrite();
+  }
+
+  Future<void> _handleIncomingFileEnd(Map<String, dynamic> msg) async {
+    if (_currentFileSink != null) {
+      await _currentFileSink!.flush();
+      await _currentFileSink!.close();
+      _currentFileSink = null;
+
+      final savedPath = _currentSavedPath ?? '';
+      final total = _currentReceivedBytes;
+      onFileCompleted?.call(
+        _currentSessionId ?? 'webrtc',
+        _currentFileName ?? 'file',
+        savedPath,
+        total,
+      );
+    }
+  }
+
+  Future<void> _abortCurrentFileSink() async {
+    if (_currentFileSink != null) {
+      try {
+        await _currentFileSink!.close();
+      } catch (_) {}
+      _currentFileSink = null;
+    }
+  }
+
+  /// Stream a file over WebRTC DataChannel with backpressure
+  Future<bool> streamFile({
+    required File file,
+    required String sessionId,
+    required SharedFileMetadata metadata,
+    required Function(int sentBytes) onProgress,
+  }) async {
+    if (_dataChannel == null || _dataChannel!.state != RTCDataChannelState.RTCDataChannelOpen) {
+      return false;
+    }
+
+    final fileSize = await file.length();
+    // 1. Send file start metadata
+    final startHeader = jsonEncode({
+      'type': 'FILE_START',
+      'sessionId': sessionId,
+      'fileName': metadata.name,
+      'fileSize': fileSize,
+    });
+    await _dataChannel!.send(RTCDataChannelMessage(startHeader));
+
+    // 2. Stream binary chunks (32 KB chunk size for WebRTC reliability)
+    final stream = file.openRead();
+    int sentBytes = 0;
+
+    await for (final chunk in stream) {
+      // Backpressure: if buffer exceeds 2MB, wait for it to clear
+      while ((_dataChannel!.bufferedAmount ?? 0) > 2 * 1024 * 1024) {
+        await Future.delayed(const Duration(milliseconds: 20));
+      }
+
+      await _dataChannel!.send(RTCDataChannelMessage.fromBinary(Uint8List.fromList(chunk)));
+      sentBytes += chunk.length;
+      onProgress(sentBytes);
+    }
+
+    // 3. Send file complete header
+    final endHeader = jsonEncode({
+      'type': 'FILE_END',
+      'sessionId': sessionId,
+      'fileName': metadata.name,
+      'totalBytes': sentBytes,
+    });
+    await _dataChannel!.send(RTCDataChannelMessage(endHeader));
+    return true;
   }
 
   /// Send text or link instantly
@@ -154,41 +326,20 @@ class WebRtcService {
     await _dataChannel!.send(RTCDataChannelMessage(payload));
   }
 
-  /// Send transfer offer metadata
-  Future<void> sendTransferOffer({
-    required String sessionId,
-    required List<SharedFileMetadata> files,
-  }) async {
-    if (_dataChannel == null) throw Exception('DataChannel not initialized');
-
-    final payload = jsonEncode({
-      'type': 'TRANSFER_OFFER',
-      'sessionId': sessionId,
-      'files': files.map((f) => f.toJson()).toList(),
-      'totalBytes': files.fold<int>(0, (sum, f) => sum + f.size),
-    });
-
-    await _dataChannel!.send(RTCDataChannelMessage(payload));
-  }
-
-  /// Send a raw binary file chunk with backpressure awareness
-  Future<void> sendBinaryChunk(Uint8List frame) async {
-    if (_dataChannel == null) return;
-
-    // Backpressure check: if buffer exceeds 8MB, pause briefly
-    while ((_dataChannel!.bufferedAmount ?? 0) > 8 * 1024 * 1024) {
-      await Future.delayed(const Duration(milliseconds: 20));
-    }
-
-    await _dataChannel!.send(RTCDataChannelMessage.fromBinary(frame));
+  Future<void> closeConnection() async {
+    await _abortCurrentFileSink();
+    try {
+      await _dataChannel?.close();
+      await _peerConnection?.close();
+    } catch (_) {}
+    _dataChannel = null;
+    _peerConnection = null;
   }
 
   void dispose() {
-    _dataChannel?.close();
-    _peerConnection?.close();
+    closeConnection();
     _connectionStateController.close();
     _receivedTextController.close();
-    _fileChunkController.close();
     _transferOfferController.close();
   }
 }

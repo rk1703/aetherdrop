@@ -1,0 +1,9 @@
+-keep class dev.steenbakker.mobile_scanner.** { *; }
+-keep interface dev.steenbakker.mobile_scanner.** { *; }
+-dontwarn dev.steenbakker.mobile_scanner.**
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
+-keep class androidx.camera.** { *; }
+-dontwarn androidx.camera.**
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**
