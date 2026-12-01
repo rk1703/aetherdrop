@@ -1,7 +1,7 @@
 name: aetherdrop
 description: "Universal, zero-cost, peer-to-peer file, text, and link sharing across every operating system and the web."
 publish_to: "none"
-version: 0.1.0+1
+version: 1.0.1+2
 
 environment:
   sdk: ">=3.3.0 <4.0.0"

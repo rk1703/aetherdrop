@@ -15,9 +15,11 @@ Get the latest stable release for your device from [GitHub Releases](https://git
 
 | Platform | Download | Instructions |
 | :--- | :--- | :--- |
-| **Android** | [📱 **AetherDrop.apk**](https://github.com/rk1703/aetherdrop/releases/download/v1.0.0/AetherDrop.apk) | Enable *"Install from unknown sources"*, tap install & run. |
-| **Windows** | [💻 **AetherDrop-Windows.zip**](https://github.com/rk1703/aetherdrop/releases/download/v1.0.0/AetherDrop-Windows.zip) | Extract `.zip` and double-click `aetherdrop.exe` (or `Launch_AetherDrop.bat`). |
-| **Web PWA** | [🌐 **AetherDrop-Web-PWA.zip**](https://github.com/rk1703/aetherdrop/releases/download/v1.0.0/AetherDrop-Web-PWA.zip) | Deploy folder to Cloudflare Pages, Vercel, or host locally. |
+| **Android** | [📱 **AetherDrop-Android.apk**](https://github.com/rk1703/aetherdrop/releases/latest/download/AetherDrop-Android.apk) | Enable *"Install from unknown sources"*, tap install & run. |
+| **Windows** | [💻 **AetherDrop-Windows-x64.zip**](https://github.com/rk1703/aetherdrop/releases/latest/download/AetherDrop-Windows-x64.zip) | Extract `.zip` and double-click `aetherdrop.exe`. |
+| **macOS** | [🍎 **AetherDrop-macOS.zip**](https://github.com/rk1703/aetherdrop/releases/latest/download/AetherDrop-macOS.zip) | Unzip and right-click `aetherdrop.app` → **Open**. |
+| **iOS** | [📲 **AetherDrop-iOS-Unsigned.ipa**](https://github.com/rk1703/aetherdrop/releases/latest/download/AetherDrop-iOS-Unsigned.ipa) | Sideload with AltStore / SideStore / Sideloadly. |
+| **Web PWA** | [🌐 **AetherDrop-Web-PWA.zip**](https://github.com/rk1703/aetherdrop/releases/latest/download/AetherDrop-Web-PWA.zip) | Deploy folder to GitHub Pages, Cloudflare Pages, or Vercel. |
 
 ---
 
