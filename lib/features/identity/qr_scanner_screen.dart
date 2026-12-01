@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -30,8 +32,15 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
   }
 
   Future<void> _startScanner() async {
-    final status = await Permission.camera.request();
-    if (status.isGranted && mounted) {
+    bool canStart = true;
+    // On Android we explicitly request camera permission first.
+    // On iOS/macOS, mobile_scanner handles native AVCaptureDevice permission prompts directly
+    // (avoiding permission_handler's PERMISSION_CAMERA=0 compile-time default on iOS and missing plugin on macOS).
+    if (!kIsWeb && Platform.isAndroid) {
+      final status = await Permission.camera.request();
+      canStart = status.isGranted;
+    }
+    if (canStart && mounted) {
       try {
         await _controller.start();
       } catch (e) {
@@ -126,7 +135,11 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
                         ),
                         icon: const Icon(Icons.settings_rounded, size: 18),
                         label: const Text('Open Settings'),
-                        onPressed: () => openAppSettings(),
+                        onPressed: () async {
+                          try {
+                            await openAppSettings();
+                          } catch (_) {}
+                        },
                       ),
                       const SizedBox(height: 10),
                       TextButton.icon(

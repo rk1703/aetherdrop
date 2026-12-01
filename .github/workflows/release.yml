@@ -1,6 +1,7 @@
 name: AetherDrop Multiplatform Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*.*.*'
@@ -26,6 +27,16 @@ jobs:
             command: flutter build windows --release
             output_dir: build/windows/x64/runner/Release
             artifact_name: AetherDrop-Windows-x64.zip
+          - os: macos-latest
+            platform: macos
+            command: flutter build macos --release
+            output_dir: build/macos/Build/Products/Release/aetherdrop.app
+            artifact_name: AetherDrop-macOS.zip
+          - os: macos-latest
+            platform: ios
+            command: flutter build ios --release --no-codesign
+            output_dir: build/ios/iphoneos/Runner.app
+            artifact_name: AetherDrop-iOS-Unsigned.ipa
           - os: ubuntu-latest
             platform: web
             command: flutter build web --release
@@ -65,10 +76,28 @@ jobs:
         run: |
           Compress-Archive -Path "${{ matrix.output_dir }}/*" -DestinationPath "${{ matrix.artifact_name }}"
 
+      - name: Archive Artifacts (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent "${{ matrix.output_dir }}" "${{ matrix.artifact_name }}"
+
+      - name: Package Unsigned IPA (iOS)
+        if: matrix.platform == 'ios'
+        run: |
+          mkdir -p Payload
+          cp -R "${{ matrix.output_dir }}" Payload/
+          zip -ry "${{ matrix.artifact_name }}" Payload
+
       - name: Archive Artifacts (Web)
         if: matrix.platform == 'web'
         run: |
           cd ${{ matrix.output_dir }} && zip -r ../../${{ matrix.artifact_name }} .
+
+      - name: Upload Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}
 
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v2

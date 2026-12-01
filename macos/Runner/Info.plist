@@ -4,6 +4,8 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>AetherDrop</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIconFile</key>
@@ -28,5 +30,16 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSCameraUsageDescription</key>
+	<string>AetherDrop uses the camera to scan pairing QR codes from other devices.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AetherDrop uses WebRTC peer-to-peer data channels for encrypted file transfers.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>AetherDrop uses your local Wi-Fi network to discover nearby devices and transfer files directly at high speed.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_aetherdrop._tcp</string>
+		<string>_aetherdrop._udp</string>
+	</array>
 </dict>
 </plist>

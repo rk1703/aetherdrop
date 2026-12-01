@@ -353,6 +353,11 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
         final dir = Directory('/storage/emulated/0/Download');
         if (await dir.exists()) return dir.path;
       }
+      if (Platform.isIOS) {
+        // Exposed directly in the Apple Files app when UIFileSharingEnabled is true.
+        final appDir = await getApplicationDocumentsDirectory();
+        return appDir.path;
+      }
       final downloadsDir = await getDownloadsDirectory();
       if (downloadsDir != null) return downloadsDir.path;
       final appDir = await getApplicationDocumentsDirectory();
