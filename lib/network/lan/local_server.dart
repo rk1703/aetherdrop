@@ -17,8 +17,26 @@ typedef TransferApprovalCallback = Future<bool> Function(
 
 typedef TextReceivedCallback = void Function(String senderAlias, String text);
 typedef PairHandshakeCallback = Future<bool> Function(PairingPayload payload);
-typedef FileProgressCallback = void Function(String sessionId, String fileName, int receivedBytes, int totalBytes);
-typedef FileCompletedCallback = void Function(String sessionId, String fileName, String savedPath, int totalBytes);
+typedef FileProgressCallback = void Function(
+  String sessionId,
+  String fileName,
+  int receivedBytes,
+  int totalBytes, {
+  int fileIndex,
+  int totalFiles,
+  int batchOffsetBytes,
+  int batchTotalBytes,
+});
+typedef FileCompletedCallback = void Function(
+  String sessionId,
+  String fileName,
+  String savedPath,
+  int totalBytes, {
+  int fileIndex,
+  int totalFiles,
+  int batchOffsetBytes,
+  int batchTotalBytes,
+});
 typedef DownloadDirectoryProvider = Future<String> Function();
 
 class LocalHttpServer {
@@ -147,6 +165,11 @@ class LocalHttpServer {
       final rawFileName = request.headers['x-file-name'] ?? 'received_file';
       final fileName = Uri.decodeComponent(rawFileName);
       final fileSize = int.tryParse(request.headers['x-file-size'] ?? '0') ?? 0;
+      final fileIndex = int.tryParse(request.headers['x-file-index'] ?? '0') ?? 0;
+      final totalFiles = int.tryParse(request.headers['x-total-files'] ?? '1') ?? 1;
+      final batchOffsetBytes = int.tryParse(request.headers['x-batch-bytes-offset'] ?? '0') ?? 0;
+      final parsedBatchTotal = int.tryParse(request.headers['x-batch-total-bytes'] ?? '0') ?? 0;
+      final batchTotalBytes = parsedBatchTotal > 0 ? parsedBatchTotal : fileSize;
 
       // Notify UI of incoming file stream
       _incomingFilesController.add({
@@ -188,13 +211,31 @@ class LocalHttpServer {
         await for (final chunk in request.read()) {
           sink.add(chunk);
           receivedBytes += chunk.length;
-          onFileProgress?.call(sessionId, fileName, receivedBytes, fileSize);
+          onFileProgress?.call(
+            sessionId,
+            fileName,
+            batchOffsetBytes + receivedBytes,
+            batchTotalBytes,
+            fileIndex: fileIndex,
+            totalFiles: totalFiles,
+            batchOffsetBytes: batchOffsetBytes,
+            batchTotalBytes: batchTotalBytes,
+          );
         }
 
         await sink.flush();
         await sink.close();
 
-        onFileCompleted?.call(sessionId, fileName, targetFile.path, receivedBytes);
+        onFileCompleted?.call(
+          sessionId,
+          fileName,
+          targetFile.path,
+          receivedBytes,
+          fileIndex: fileIndex,
+          totalFiles: totalFiles,
+          batchOffsetBytes: batchOffsetBytes + receivedBytes,
+          batchTotalBytes: batchTotalBytes,
+        );
 
         return Response.ok(
           jsonEncode({

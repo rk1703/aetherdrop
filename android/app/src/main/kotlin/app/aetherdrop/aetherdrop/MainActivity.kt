@@ -8,15 +8,22 @@ import android.webkit.MimeTypeMap
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "app.aetherdrop/share_intent"
     private var methodChannel: MethodChannel? = null
     private var pendingSharedData: Map<String, Any?>? = null
     private val executor = Executors.newSingleThreadExecutor()
+    private val ioPool = Executors.newCachedThreadPool()
+    private val openStreams = ConcurrentHashMap<Int, InputStream>()
+    private val nextStreamId = AtomicInteger(1)
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -32,6 +39,93 @@ class MainActivity : FlutterActivity() {
                 "clearSharedCache" -> {
                     executor.execute {
                         cleanStagingCache()
+                    }
+                    result.success(true)
+                }
+                "getContentSize" -> {
+                    val uriStr = call.argument<String>("uri")
+                    ioPool.execute {
+                        var size = 0L
+                        try {
+                            if (!uriStr.isNullOrBlank()) {
+                                val uri = Uri.parse(uriStr)
+                                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                                    if (cursor.moveToFirst() && sizeIndex != -1 && !cursor.isNull(sizeIndex)) {
+                                        size = cursor.getLong(sizeIndex)
+                                    }
+                                }
+                                if (size <= 0L) {
+                                    contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                                        if (afd.length > 0) size = afd.length
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                        runOnUiThread { result.success(size) }
+                    }
+                }
+                "openContentStream" -> {
+                    val uriStr = call.argument<String>("uri")
+                    ioPool.execute {
+                        try {
+                            if (uriStr.isNullOrBlank()) {
+                                runOnUiThread { result.success(-1) }
+                                return@execute
+                            }
+                            val uri = Uri.parse(uriStr)
+                            val raw = contentResolver.openInputStream(uri)
+                            if (raw == null) {
+                                runOnUiThread { result.success(-1) }
+                                return@execute
+                            }
+                            val buffered = BufferedInputStream(raw, 256 * 1024)
+                            val id = nextStreamId.getAndIncrement()
+                            openStreams[id] = buffered
+                            runOnUiThread { result.success(id) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("open_stream_error", e.message, null) }
+                        }
+                    }
+                }
+                "readContentChunk" -> {
+                    val streamId = call.argument<Int>("streamId") ?: -1
+                    val chunkSize = (call.argument<Int>("chunkSize") ?: 524288).coerceIn(4096, 1048576)
+                    ioPool.execute {
+                        val stream = openStreams[streamId]
+                        if (stream == null) {
+                            runOnUiThread { result.success(null) }
+                            return@execute
+                        }
+                        try {
+                            val buffer = ByteArray(chunkSize)
+                            var totalRead = 0
+                            while (totalRead < chunkSize) {
+                                val n = stream.read(buffer, totalRead, chunkSize - totalRead)
+                                if (n <= 0) break
+                                totalRead += n
+                            }
+                            if (totalRead <= 0) {
+                                runOnUiThread { result.success(ByteArray(0)) }
+                            } else if (totalRead == chunkSize) {
+                                runOnUiThread { result.success(buffer) }
+                            } else {
+                                runOnUiThread { result.success(buffer.copyOf(totalRead)) }
+                            }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("read_stream_error", e.message, null) }
+                        }
+                    }
+                }
+                "closeContentStream" -> {
+                    val streamId = call.argument<Int>("streamId") ?: -1
+                    val stream = openStreams.remove(streamId)
+                    ioPool.execute {
+                        try {
+                            stream?.close()
+                        } catch (_: Exception) {
+                        }
                     }
                     result.success(true)
                 }
@@ -187,6 +281,36 @@ class MainActivity : FlutterActivity() {
                 if (!ext.isNullOrBlank()) {
                     fileName = "$fileName.$ext"
                 }
+            }
+
+            if (fileSize <= 0L) {
+                try {
+                    contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                        if (afd.length > 0) fileSize = afd.length
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            // Verify the content URI is readable directly; if so, pass the content:// URI
+            // instead of copying gigabytes into cacheDir.
+            var canStreamDirectly = false
+            if (uri.scheme == "content") {
+                try {
+                    contentResolver.openInputStream(uri)?.use {
+                        canStreamDirectly = true
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            if (canStreamDirectly) {
+                return mapOf(
+                    "path" to uri.toString(),
+                    "name" to fileName,
+                    "size" to fileSize,
+                    "mimeType" to mimeType
+                )
             }
 
             val stagingDir = File(cacheDir, "shared_staging")

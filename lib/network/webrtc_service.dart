@@ -13,8 +13,26 @@ enum WebRtcConnectionState {
   failed,
 }
 
-typedef WebRtcProgressCallback = void Function(String sessionId, String fileName, int receivedBytes, int totalBytes);
-typedef WebRtcCompletedCallback = void Function(String sessionId, String fileName, String savedPath, int totalBytes);
+typedef WebRtcProgressCallback = void Function(
+  String sessionId,
+  String fileName,
+  int receivedBytes,
+  int totalBytes, {
+  int fileIndex,
+  int totalFiles,
+  int batchOffsetBytes,
+  int batchTotalBytes,
+});
+typedef WebRtcCompletedCallback = void Function(
+  String sessionId,
+  String fileName,
+  String savedPath,
+  int totalBytes, {
+  int fileIndex,
+  int totalFiles,
+  int batchOffsetBytes,
+  int batchTotalBytes,
+});
 
 class WebRtcService {
   RTCPeerConnection? _peerConnection;
@@ -42,6 +60,10 @@ class WebRtcService {
   String? _currentSavedPath;
   int _currentFileSize = 0;
   int _currentReceivedBytes = 0;
+  int _currentFileIndex = 0;
+  int _currentTotalFiles = 1;
+  int _currentBatchOffsetBytes = 0;
+  int _currentBatchTotalBytes = 0;
 
   // ICE Candidate queue to prevent candidates dropping before remote description is set
   final List<RTCIceCandidate> _queuedCandidates = [];
@@ -192,8 +214,12 @@ class WebRtcService {
           onFileProgress?.call(
             _currentSessionId ?? 'webrtc',
             _currentFileName ?? 'file',
-            _currentReceivedBytes,
-            _currentFileSize,
+            _currentBatchOffsetBytes + _currentReceivedBytes,
+            _currentBatchTotalBytes > 0 ? _currentBatchTotalBytes : _currentFileSize,
+            fileIndex: _currentFileIndex,
+            totalFiles: _currentTotalFiles,
+            batchOffsetBytes: _currentBatchOffsetBytes,
+            batchTotalBytes: _currentBatchTotalBytes,
           );
         } else if (_currentFileSink != null) {
           _currentFileSink!.add(message.binary);
@@ -201,8 +227,12 @@ class WebRtcService {
           onFileProgress?.call(
             _currentSessionId ?? 'webrtc',
             _currentFileName ?? 'file',
-            _currentReceivedBytes,
-            _currentFileSize,
+            _currentBatchOffsetBytes + _currentReceivedBytes,
+            _currentBatchTotalBytes > 0 ? _currentBatchTotalBytes : _currentFileSize,
+            fileIndex: _currentFileIndex,
+            totalFiles: _currentTotalFiles,
+            batchOffsetBytes: _currentBatchOffsetBytes,
+            batchTotalBytes: _currentBatchTotalBytes,
           );
         }
       } else {
@@ -233,6 +263,11 @@ class WebRtcService {
     _currentFileName = msg['fileName'] as String? ?? 'received_file';
     _currentFileSize = msg['fileSize'] as int? ?? 0;
     _currentReceivedBytes = 0;
+    _currentFileIndex = msg['fileIndex'] as int? ?? 0;
+    _currentTotalFiles = msg['totalFiles'] as int? ?? 1;
+    _currentBatchOffsetBytes = msg['batchOffsetBytes'] as int? ?? 0;
+    final parsedBatchTotal = msg['batchTotalBytes'] as int? ?? 0;
+    _currentBatchTotalBytes = parsedBatchTotal > 0 ? parsedBatchTotal : _currentFileSize;
 
     if (kIsWeb) {
       _webReceivedBytes = BytesBuilder(copy: false);
@@ -270,6 +305,10 @@ class WebRtcService {
   }
 
   Future<void> _handleIncomingFileEnd(Map<String, dynamic> msg) async {
+    final fileIndex = msg['fileIndex'] as int? ?? _currentFileIndex;
+    final totalFiles = msg['totalFiles'] as int? ?? _currentTotalFiles;
+    final batchTotalBytes = _currentBatchTotalBytes > 0 ? _currentBatchTotalBytes : _currentFileSize;
+
     if (kIsWeb && _webReceivedBytes != null) {
       final bytes = _webReceivedBytes!.takeBytes();
       _webReceivedBytes = null;
@@ -280,6 +319,10 @@ class WebRtcService {
         fileName,
         savedLabel.isNotEmpty ? savedLabel : 'Browser Downloads',
         _currentReceivedBytes,
+        fileIndex: fileIndex,
+        totalFiles: totalFiles,
+        batchOffsetBytes: _currentBatchOffsetBytes + _currentReceivedBytes,
+        batchTotalBytes: batchTotalBytes,
       );
       return;
     }
@@ -296,6 +339,10 @@ class WebRtcService {
         _currentFileName ?? 'file',
         savedPath,
         total,
+        fileIndex: fileIndex,
+        totalFiles: totalFiles,
+        batchOffsetBytes: _currentBatchOffsetBytes + total,
+        batchTotalBytes: batchTotalBytes,
       );
     }
   }
@@ -315,6 +362,10 @@ class WebRtcService {
     required Uint8List bytes,
     required String sessionId,
     required SharedFileMetadata metadata,
+    int fileIndex = 0,
+    int totalFiles = 1,
+    int batchOffsetBytes = 0,
+    int batchTotalBytes = 0,
     required Function(int sentBytes) onProgress,
   }) async {
     if (_dataChannel == null || _dataChannel!.state != RTCDataChannelState.RTCDataChannelOpen) {
@@ -327,6 +378,10 @@ class WebRtcService {
       'sessionId': sessionId,
       'fileName': metadata.name,
       'fileSize': fileSize,
+      'fileIndex': fileIndex,
+      'totalFiles': totalFiles,
+      'batchOffsetBytes': batchOffsetBytes,
+      'batchTotalBytes': batchTotalBytes > 0 ? batchTotalBytes : fileSize,
     });
     await _dataChannel!.send(RTCDataChannelMessage(startHeader));
 
@@ -359,38 +414,45 @@ class WebRtcService {
       'sessionId': sessionId,
       'fileName': metadata.name,
       'totalBytes': sentBytes,
+      'fileIndex': fileIndex,
+      'totalFiles': totalFiles,
     });
     await _dataChannel!.send(RTCDataChannelMessage(endHeader));
     return true;
   }
 
-  /// Stream a file over WebRTC DataChannel with backpressure
-  Future<bool> streamFile({
-    required File file,
+  /// Stream a byte stream (Filesystem File or Android content:// URI) over WebRTC DataChannel
+  Future<bool> streamStream({
+    required Stream<List<int>> byteStream,
+    required int fileSize,
     required String sessionId,
     required SharedFileMetadata metadata,
+    int fileIndex = 0,
+    int totalFiles = 1,
+    int batchOffsetBytes = 0,
+    int batchTotalBytes = 0,
     required Function(int sentBytes) onProgress,
   }) async {
     if (_dataChannel == null || _dataChannel!.state != RTCDataChannelState.RTCDataChannelOpen) {
       return false;
     }
 
-    final fileSize = await file.length();
-    // 1. Send file start metadata
     final startHeader = jsonEncode({
       'type': 'FILE_START',
       'sessionId': sessionId,
       'fileName': metadata.name,
       'fileSize': fileSize,
+      'fileIndex': fileIndex,
+      'totalFiles': totalFiles,
+      'batchOffsetBytes': batchOffsetBytes,
+      'batchTotalBytes': batchTotalBytes > 0 ? batchTotalBytes : fileSize,
     });
     await _dataChannel!.send(RTCDataChannelMessage(startHeader));
 
-    // 2. Stream binary chunks sliced to 16 KB for cross-browser WebRTC compatibility
     const chunkSize = 16384;
-    final stream = file.openRead();
     int sentBytes = 0;
 
-    await for (final chunk in stream) {
+    await for (final chunk in byteStream) {
       int offset = 0;
       while (offset < chunk.length) {
         if (_dataChannel == null || _dataChannel!.state != RTCDataChannelState.RTCDataChannelOpen) {
@@ -408,15 +470,41 @@ class WebRtcService {
       }
     }
 
-    // 3. Send file complete header
     final endHeader = jsonEncode({
       'type': 'FILE_END',
       'sessionId': sessionId,
       'fileName': metadata.name,
       'totalBytes': sentBytes,
+      'fileIndex': fileIndex,
+      'totalFiles': totalFiles,
     });
     await _dataChannel!.send(RTCDataChannelMessage(endHeader));
     return true;
+  }
+
+  /// Stream a file over WebRTC DataChannel with backpressure
+  Future<bool> streamFile({
+    required File file,
+    required String sessionId,
+    required SharedFileMetadata metadata,
+    int fileIndex = 0,
+    int totalFiles = 1,
+    int batchOffsetBytes = 0,
+    int batchTotalBytes = 0,
+    required Function(int sentBytes) onProgress,
+  }) async {
+    final fileSize = await file.length();
+    return streamStream(
+      byteStream: file.openRead(),
+      fileSize: fileSize,
+      sessionId: sessionId,
+      metadata: metadata,
+      fileIndex: fileIndex,
+      totalFiles: totalFiles,
+      batchOffsetBytes: batchOffsetBytes,
+      batchTotalBytes: batchTotalBytes,
+      onProgress: onProgress,
+    );
   }
 
   /// Send text or link instantly

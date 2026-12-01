@@ -33,6 +33,9 @@ class TransferSession {
   final TransferStatus status;
   final String? errorMessage;
   final DateTime createdAt;
+  final int currentFileIndex;
+  final int totalFilesCount;
+  final String? currentFileName;
 
   const TransferSession({
     required this.sessionId,
@@ -49,14 +52,21 @@ class TransferSession {
     this.status = TransferStatus.idle,
     this.errorMessage,
     required this.createdAt,
+    this.currentFileIndex = 0,
+    this.totalFilesCount = 1,
+    this.currentFileName,
   });
 
   TransferSession copyWith({
+    int? totalBytes,
     int? transferredBytes,
     double? progressPercent,
     double? transferSpeedBytesPerSec,
     TransferStatus? status,
     String? errorMessage,
+    int? currentFileIndex,
+    int? totalFilesCount,
+    String? currentFileName,
   }) {
     return TransferSession(
       sessionId: sessionId,
@@ -66,13 +76,16 @@ class TransferSession {
       route: route,
       files: files,
       sharedText: sharedText,
-      totalBytes: totalBytes,
+      totalBytes: totalBytes ?? this.totalBytes,
       transferredBytes: transferredBytes ?? this.transferredBytes,
       progressPercent: progressPercent ?? this.progressPercent,
       transferSpeedBytesPerSec: transferSpeedBytesPerSec ?? this.transferSpeedBytesPerSec,
       status: status ?? this.status,
       errorMessage: errorMessage ?? this.errorMessage,
       createdAt: createdAt,
+      currentFileIndex: currentFileIndex ?? this.currentFileIndex,
+      totalFilesCount: totalFilesCount ?? this.totalFilesCount,
+      currentFileName: currentFileName ?? this.currentFileName,
     );
   }
 }

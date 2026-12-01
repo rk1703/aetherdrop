@@ -121,13 +121,17 @@ class LanClient {
     return false;
   }
 
-  /// Stream a file directly to the recipient over LAN with backpressure
+  /// Stream a file directly to the recipient over LAN with socket backpressure
   Future<bool> streamFile({
     required String targetIp,
     required int targetPort,
     required String sessionId,
     required SharedFileMetadata fileMetadata,
     required Stream<List<int>> byteStream,
+    int fileIndex = 0,
+    int totalFiles = 1,
+    int batchOffsetBytes = 0,
+    int batchTotalBytes = 0,
     Function(int sentBytes)? onProgress,
   }) async {
     if (kIsWeb || _httpClient == null) return false;
@@ -139,16 +143,35 @@ class LanClient {
       request.headers.set('x-session-id', sessionId);
       request.headers.set('x-file-name', Uri.encodeComponent(fileMetadata.name));
       request.headers.set('x-file-size', fileMetadata.size.toString());
+      request.headers.set('x-file-index', fileIndex.toString());
+      request.headers.set('x-total-files', totalFiles.toString());
+      request.headers.set('x-batch-bytes-offset', batchOffsetBytes.toString());
+      request.headers.set(
+        'x-batch-total-bytes',
+        (batchTotalBytes > 0 ? batchTotalBytes : fileMetadata.size).toString(),
+      );
       request.headers.contentType = ContentType.binary;
+      if (fileMetadata.size > 0) {
+        request.contentLength = fileMetadata.size;
+      }
 
       var sentBytes = 0;
+      var unflushedBytes = 0;
       await for (final chunk in byteStream) {
         request.add(chunk);
         sentBytes += chunk.length;
-        if (onProgress != null) onProgress(sentBytes);
+        unflushedBytes += chunk.length;
+        // Flush every 1 MB so RAM stays low for multi-GB files and speed/ETA stay accurate
+        if (unflushedBytes >= 1048576) {
+          await request.flush();
+          unflushedBytes = 0;
+        }
+        onProgress?.call(sentBytes);
       }
+      await request.flush();
 
       final response = await request.close();
+      await response.drain();
       return response.statusCode == 200;
     } catch (e) {
       debugPrint('[LanClient] Error streaming file over LAN: $e');

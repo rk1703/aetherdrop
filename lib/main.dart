@@ -4,6 +4,7 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:android_file_picker/android_file_picker.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
@@ -455,32 +456,70 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           }
           return false;
         },
-        onFileProgress: (sessionId, fileName, receivedBytes, totalBytes) {
-          if (_transferManager.activeSession == null || _transferManager.activeSession?.sessionId != sessionId) {
+        onFileProgress: (
+          sessionId,
+          fileName,
+          receivedBytes,
+          totalBytes, {
+          int fileIndex = 0,
+          int totalFiles = 1,
+          int batchOffsetBytes = 0,
+          int batchTotalBytes = 0,
+        }) {
+          final effectiveTotal = batchTotalBytes > 0 ? batchTotalBytes : totalBytes;
+          if (_transferManager.activeSession == null ||
+              _transferManager.activeSession?.sessionId != sessionId) {
             _transferManager.startSession(
+              sessionId: sessionId,
               peer: Device(id: 'incoming', alias: 'Peer', platform: DevicePlatform.unknown, lastSeen: DateTime.now()),
               isSender: false,
               route: TransferRoute.lanDirect,
-              files: [SharedFileMetadata(id: sessionId, name: fileName, size: totalBytes, mimeType: 'file')],
+              overrideTotalBytes: effectiveTotal,
+              overrideTotalFiles: totalFiles,
+              currentFileName: fileName,
+              files: [SharedFileMetadata(id: sessionId, name: fileName, size: effectiveTotal, mimeType: 'file')],
             );
           }
-          final pct = totalBytes > 0 ? (receivedBytes / totalBytes).clamp(0.0, 1.0) : 0.0;
+          final pct = effectiveTotal > 0 ? (receivedBytes / effectiveTotal).clamp(0.0, 1.0) : 0.0;
           _transferManager.updateProgress(
             bytesTransferred: receivedBytes,
             progressPercent: pct,
-            speedBytesPerSec: 0,
+            totalBytes: effectiveTotal,
+            currentFileIndex: fileIndex,
+            totalFilesCount: totalFiles,
+            currentFileName: fileName,
           );
         },
-        onFileCompleted: (sessionId, fileName, savedPath, totalBytes) {
+        onFileCompleted: (
+          sessionId,
+          fileName,
+          savedPath,
+          totalBytes, {
+          int fileIndex = 0,
+          int totalFiles = 1,
+          int batchOffsetBytes = 0,
+          int batchTotalBytes = 0,
+        }) {
+          final isBatchDone = (fileIndex + 1) >= totalFiles;
+          final effectiveTotal = batchTotalBytes > 0 ? batchTotalBytes : totalBytes;
+          final cumulativeCompleted = batchOffsetBytes > 0 ? batchOffsetBytes : totalBytes;
+          final pct = effectiveTotal > 0 ? (cumulativeCompleted / effectiveTotal).clamp(0.0, 1.0) : 1.0;
+
           _transferManager.updateProgress(
-            bytesTransferred: totalBytes,
-            progressPercent: 1.0,
-            speedBytesPerSec: 0,
+            bytesTransferred: cumulativeCompleted,
+            progressPercent: isBatchDone ? 1.0 : pct,
+            totalBytes: effectiveTotal,
+            currentFileIndex: fileIndex,
+            totalFilesCount: totalFiles,
+            currentFileName: fileName,
+            forceNotify: true,
           );
-          _transferManager.complete();
+          if (isBatchDone) {
+            _transferManager.complete();
+          }
           if (mounted) {
             final item = ReceivedItem(
-              id: 'file_${DateTime.now().millisecondsSinceEpoch}',
+              id: 'file_${DateTime.now().microsecondsSinceEpoch}',
               senderAlias: 'Peer',
               content: savedPath,
               fileName: fileName,
@@ -488,7 +527,13 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
               type: ReceivedItemType.file,
             );
             setState(() => _receivedItems.insert(0, item));
-            _showNotification('Saved: $fileName\nLocation: $savedPath');
+            if (isBatchDone) {
+              _showNotification(
+                totalFiles > 1
+                    ? 'Received all $totalFiles files!'
+                    : 'Saved: $fileName\nLocation: $savedPath',
+              );
+            }
           }
         },
         onTextReceived: (senderAlias, text) {
@@ -542,17 +587,28 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   }
 
   Future<void> _pickFiles() async {
-    final files = await FilePicker.pickFiles();
+    final files = await FilePicker.pickFiles(
+      androidOptions: const FilePickerAndroidOptions(
+        safOptions: AndroidSAFOptions(
+          grant: AndroidSAFGrant.transient,
+          accessMode: AndroidSAFAccessMode.readOnly,
+          persistGrant: false,
+          copyToCache: false,
+        ),
+      ),
+    );
     if (files.isNotEmpty) {
       final List<SharedFileMetadata> newFiles = [];
+      int addedBytes = 0;
       for (var f in files) {
         final Uint8List? bytes = kIsWeb ? await f.readAsBytes() : null;
         final int size = kIsWeb
             ? (bytes?.length ?? (await f.length()) ?? 0)
             : (f.lengthSync() ?? (await f.length()) ?? 0);
+        addedBytes += size;
         newFiles.add(
           SharedFileMetadata(
-            id: DateTime.now().microsecondsSinceEpoch.toString(),
+            id: '${DateTime.now().microsecondsSinceEpoch}_${newFiles.length}',
             name: f.name,
             size: size,
             mimeType: f.extension ?? 'application/octet-stream',
@@ -564,6 +620,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       setState(() {
         _selectedFiles.addAll(newFiles);
       });
+      _showNotification('Staged ${newFiles.length} file(s) (${_formatBytes(addedBytes)})');
     }
   }
 
@@ -586,24 +643,33 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
 
     if (_selectedFiles.isNotEmpty) {
       final sessionId = 'tx_${DateTime.now().millisecondsSinceEpoch}';
+      final totalFiles = _selectedFiles.length;
+      final totalBytes = _selectedFiles.fold<int>(0, (sum, f) => sum + f.size);
       _transferManager.startSession(
+        sessionId: sessionId,
         peer: target,
         isSender: true,
         route: route,
         files: List.from(_selectedFiles),
+        overrideTotalBytes: totalBytes,
+        overrideTotalFiles: totalFiles,
       );
 
-      final totalBytes = _selectedFiles.fold<int>(0, (sum, f) => sum + f.size);
       int totalSentSoFar = 0;
       bool allSucceeded = true;
 
-      for (final file in _selectedFiles) {
+      for (int i = 0; i < totalFiles; i++) {
+        final file = _selectedFiles[i];
         if (_transferManager.isCancelled) break;
         int fileSent = 0;
         final success = await _smartRouter!.streamFileToDevice(
           targetDevice: target,
           file: file,
           sessionId: sessionId,
+          fileIndex: i,
+          totalFiles: totalFiles,
+          batchOffsetBytes: totalSentSoFar,
+          batchTotalBytes: totalBytes,
           onProgress: (sentBytes) {
             fileSent = sentBytes;
             final overallSent = totalSentSoFar + fileSent;
@@ -611,7 +677,9 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
             _transferManager.updateProgress(
               bytesTransferred: overallSent,
               progressPercent: pct,
-              speedBytesPerSec: 0,
+              currentFileIndex: i,
+              totalFilesCount: totalFiles,
+              currentFileName: file.name,
             );
           },
         );
@@ -626,10 +694,12 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
         _transferManager.updateProgress(
           bytesTransferred: totalBytes,
           progressPercent: 1.0,
-          speedBytesPerSec: 0,
+          currentFileIndex: totalFiles - 1,
+          totalFilesCount: totalFiles,
+          forceNotify: true,
         );
         _transferManager.complete();
-        _showNotification('Transferred ${_selectedFiles.length} files to ${target.alias}!');
+        _showNotification('Transferred $totalFiles files to ${target.alias}!');
         setState(() => _selectedFiles.clear());
       } else if (_transferManager.isCancelled) {
         _showNotification('Transfer cancelled.');
@@ -879,26 +949,35 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     );
 
     final sessionId = 'pin_tx_${DateTime.now().millisecondsSinceEpoch}';
+    final totalFiles = _selectedFiles.length;
+    final totalBytes = _selectedFiles.fold<int>(0, (sum, f) => sum + f.size);
     _transferManager.startSession(
+      sessionId: sessionId,
       peer: dummyPeer,
       isSender: true,
       route: TransferRoute.wanWebRTC,
       files: List.from(_selectedFiles),
+      overrideTotalBytes: totalBytes,
+      overrideTotalFiles: totalFiles,
     );
 
     _showNotification('Connecting to PIN $pin via WebRTC Signaling Relay...');
 
-    final totalBytes = _selectedFiles.fold<int>(0, (sum, f) => sum + f.size);
     int totalSentSoFar = 0;
     bool allSucceeded = true;
 
-    for (final file in _selectedFiles) {
+    for (int i = 0; i < totalFiles; i++) {
+      final file = _selectedFiles[i];
       if (_transferManager.isCancelled) break;
       int fileSent = 0;
       final success = await _smartRouter!.streamFileToPin(
         pin: cleanPin,
         file: file,
         sessionId: sessionId,
+        fileIndex: i,
+        totalFiles: totalFiles,
+        batchOffsetBytes: totalSentSoFar,
+        batchTotalBytes: totalBytes,
         onProgress: (sentBytes) {
           fileSent = sentBytes;
           final overallSent = totalSentSoFar + fileSent;
@@ -906,7 +985,9 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
           _transferManager.updateProgress(
             bytesTransferred: overallSent,
             progressPercent: pct,
-            speedBytesPerSec: 0,
+            currentFileIndex: i,
+            totalFilesCount: totalFiles,
+            currentFileName: file.name,
           );
         },
       );
@@ -921,10 +1002,12 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       _transferManager.updateProgress(
         bytesTransferred: totalBytes,
         progressPercent: 1.0,
-        speedBytesPerSec: 0,
+        currentFileIndex: totalFiles - 1,
+        totalFilesCount: totalFiles,
+        forceNotify: true,
       );
       _transferManager.complete();
-      _showNotification('Transferred ${_selectedFiles.length} files to Receiver via Internet!');
+      _showNotification('Transferred $totalFiles files to Receiver via Internet!');
       setState(() => _selectedFiles.clear());
     } else if (_transferManager.isCancelled) {
       _showNotification('Transfer cancelled.');
@@ -1258,6 +1341,13 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     );
   }
 
+  String _formatBytes(int bytes) {
+    if (bytes >= 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+    }
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
   Widget _buildActiveTransferBanner(TransferSession session) {
     final isPaused = session.status == TransferStatus.paused;
     final isCompleted = session.status == TransferStatus.completed;
@@ -1266,9 +1356,12 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     final primaryColor = Theme.of(context).colorScheme.primary;
     final routeLabel = session.route == TransferRoute.lanDirect ? 'Direct Wi-Fi (LAN)' : 'WebRTC WAN (Internet)';
 
-    final sentMb = (session.transferredBytes / 1024 / 1024).toStringAsFixed(1);
-    final totalMb = (session.totalBytes / 1024 / 1024).toStringAsFixed(1);
-    final speedMb = (session.transferSpeedBytesPerSec / 1024 / 1024).toStringAsFixed(1);
+    final sentText = _formatBytes(session.transferredBytes);
+    final totalText = _formatBytes(session.totalBytes);
+    final speedMb = (session.transferSpeedBytesPerSec / (1024 * 1024)).toStringAsFixed(1);
+    final fileCounter = session.totalFilesCount > 1
+        ? ' • File ${session.currentFileIndex + 1}/${session.totalFilesCount}'
+        : '';
 
     String etaText = '';
     if (!isCompleted && !isFailed && session.transferSpeedBytesPerSec > 0 && session.totalBytes > session.transferredBytes) {
@@ -1276,9 +1369,13 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       final seconds = (remainingBytes / session.transferSpeedBytesPerSec).ceil();
       if (seconds < 60) {
         etaText = ' • ETA: ${seconds}s';
-      } else {
+      } else if (seconds < 3600) {
         final mins = (seconds / 60).floor();
         etaText = ' • ETA: ${mins}m ${seconds % 60}s';
+      } else {
+        final hrs = (seconds / 3600).floor();
+        final mins = ((seconds % 3600) / 60).floor();
+        etaText = ' • ETA: ${hrs}h ${mins}m';
       }
     }
 
@@ -1377,7 +1474,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            '$sentMb MB / $totalMb MB$etaText',
+                            '$sentText / $totalText$fileCounter$etaText',
                             style: const TextStyle(fontSize: 11, color: Colors.grey),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -1959,9 +2056,26 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
 
           // Selected Files List with File Badges
           if (_selectedFiles.isNotEmpty) ...[
-            Text(
-              'Selected Files (${_selectedFiles.length})',
-              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+            Row(
+              children: [
+                Text(
+                  'Selected Files (${_selectedFiles.length} • ${_formatBytes(_selectedFiles.fold<int>(0, (s, f) => s + f.size))})',
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+                const Spacer(),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: Colors.grey,
+                  ),
+                  icon: const Icon(Icons.clear_all_rounded, size: 16),
+                  label: const Text('Clear All', style: TextStyle(fontSize: 12)),
+                  onPressed: () {
+                    HapticFeedback.lightImpact();
+                    setState(() => _selectedFiles.clear());
+                  },
+                ),
+              ],
             ),
             const SizedBox(height: 8),
             ListView.builder(

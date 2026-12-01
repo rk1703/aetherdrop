@@ -10,7 +10,7 @@ packages:
     source: hosted
     version: "1.3.59"
   android_file_picker:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: android_file_picker
       sha256: b8462091dcdd075511a842272374be2232e917ee2a51ecdba4aca02bff529482

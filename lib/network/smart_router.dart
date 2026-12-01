@@ -9,6 +9,7 @@ import '../features/identity/pairing_service.dart';
 import 'lan/local_server.dart';
 import 'lan/lan_client.dart';
 import 'lan/lan_discovery_service.dart';
+import 'platform/content_stream.dart';
 import 'platform/web_download.dart';
 import 'signaling_relay_service.dart';
 import 'webrtc_service.dart';
@@ -76,11 +77,47 @@ class SmartRouter {
     }
 
     // Wire WebRTC callbacks on ALL platforms (including Web / PWA)
-    _webRtcService.onFileProgress = (sessionId, fileName, receivedBytes, totalBytes) {
-      onFileProgress?.call(sessionId, fileName, receivedBytes, totalBytes);
+    _webRtcService.onFileProgress = (
+      sessionId,
+      fileName,
+      receivedBytes,
+      totalBytes, {
+      int fileIndex = 0,
+      int totalFiles = 1,
+      int batchOffsetBytes = 0,
+      int batchTotalBytes = 0,
+    }) {
+      onFileProgress?.call(
+        sessionId,
+        fileName,
+        receivedBytes,
+        totalBytes,
+        fileIndex: fileIndex,
+        totalFiles: totalFiles,
+        batchOffsetBytes: batchOffsetBytes,
+        batchTotalBytes: batchTotalBytes,
+      );
     };
-    _webRtcService.onFileCompleted = (sessionId, fileName, savedPath, totalBytes) {
-      onFileCompleted?.call(sessionId, fileName, savedPath, totalBytes);
+    _webRtcService.onFileCompleted = (
+      sessionId,
+      fileName,
+      savedPath,
+      totalBytes, {
+      int fileIndex = 0,
+      int totalFiles = 1,
+      int batchOffsetBytes = 0,
+      int batchTotalBytes = 0,
+    }) {
+      onFileCompleted?.call(
+        sessionId,
+        fileName,
+        savedPath,
+        totalBytes,
+        fileIndex: fileIndex,
+        totalFiles: totalFiles,
+        batchOffsetBytes: batchOffsetBytes,
+        batchTotalBytes: batchTotalBytes,
+      );
     };
     _webRtcService.getDownloadDirectory = getDownloadDirectory;
     _webRtcService.receivedTextStream.listen((text) {
@@ -442,15 +479,23 @@ class SmartRouter {
     required Device targetDevice,
     required SharedFileMetadata file,
     required String sessionId,
+    int fileIndex = 0,
+    int totalFiles = 1,
+    int batchOffsetBytes = 0,
+    int batchTotalBytes = 0,
     required Function(int sentBytes) onProgress,
   }) async {
     final hasBytes = file.bytes != null;
-    final File? fileObj = (!kIsWeb && file.localPath != null) ? File(file.localPath!) : null;
-    if (!hasBytes && (fileObj == null || !fileObj.existsSync())) return false;
+    final hasPath = !kIsWeb && file.localPath != null && await canReadFileOrContent(file.localPath!);
+    if (!hasBytes && !hasPath) return false;
+
+    final int effectiveSize = hasBytes
+        ? file.bytes!.length
+        : (file.size > 0 ? file.size : await resolveFileOrContentSize(file.localPath!));
 
     // 1. Try High-Speed Direct LAN first (Native only)
     final client = _lanClient;
-    if (!kIsWeb && client != null && fileObj != null && targetDevice.lanIps.isNotEmpty && targetDevice.listenPort != null) {
+    if (!kIsWeb && client != null && hasPath && targetDevice.lanIps.isNotEmpty && targetDevice.listenPort != null) {
       for (final ip in targetDevice.lanIps) {
         try {
           final ok = await client.streamFile(
@@ -458,7 +503,11 @@ class SmartRouter {
             targetPort: targetDevice.listenPort!,
             sessionId: sessionId,
             fileMetadata: file,
-            byteStream: fileObj.openRead(),
+            byteStream: openFileOrContentStream(file.localPath!),
+            fileIndex: fileIndex,
+            totalFiles: totalFiles,
+            batchOffsetBytes: batchOffsetBytes,
+            batchTotalBytes: batchTotalBytes,
             onProgress: onProgress,
           );
           if (ok) {
@@ -480,12 +529,21 @@ class SmartRouter {
                 bytes: file.bytes!,
                 sessionId: sessionId,
                 metadata: file,
+                fileIndex: fileIndex,
+                totalFiles: totalFiles,
+                batchOffsetBytes: batchOffsetBytes,
+                batchTotalBytes: batchTotalBytes,
                 onProgress: onProgress,
               )
-            : await _webRtcService.streamFile(
-                file: fileObj!,
+            : await _webRtcService.streamStream(
+                byteStream: openFileOrContentStream(file.localPath!),
+                fileSize: effectiveSize,
                 sessionId: sessionId,
                 metadata: file,
+                fileIndex: fileIndex,
+                totalFiles: totalFiles,
+                batchOffsetBytes: batchOffsetBytes,
+                batchTotalBytes: batchTotalBytes,
                 onProgress: onProgress,
               );
         if (ok) return true;
@@ -495,7 +553,6 @@ class SmartRouter {
     // 3. Fall back to Encrypted Cloud Relay (Bypasses strict carrier CGNAT)
     debugPrint('[SmartRouter] WebRTC unreachable. Falling back to Cloud Relay for ${targetDevice.alias}...');
     final topic = '${SignalingRelayService.topicPrefix}_node_${targetDevice.id}';
-    final int totalSize = hasBytes ? file.bytes!.length : await fileObj!.length();
     final fileUrl = hasBytes
         ? await _signalingRelay.uploadFileBytes(
             topic: topic,
@@ -505,8 +562,8 @@ class SmartRouter {
           )
         : await _signalingRelay.uploadFileStream(
             topic: topic,
-            byteStream: fileObj!.openRead(),
-            totalBytes: totalSize,
+            byteStream: openFileOrContentStream(file.localPath!),
+            totalBytes: effectiveSize,
             fileName: file.name,
             onProgress: (sent, total) => onProgress(sent),
           );
@@ -519,7 +576,7 @@ class SmartRouter {
           'ts': DateTime.now().millisecondsSinceEpoch,
           'url': fileUrl,
           'fileName': file.name,
-          'fileSize': totalSize,
+          'fileSize': effectiveSize,
           'sessionId': sessionId,
         },
       );
@@ -549,12 +606,19 @@ class SmartRouter {
     required String pin,
     required SharedFileMetadata file,
     required String sessionId,
+    int fileIndex = 0,
+    int totalFiles = 1,
+    int batchOffsetBytes = 0,
+    int batchTotalBytes = 0,
     required Function(int sentBytes) onProgress,
   }) async {
     final hasBytes = file.bytes != null;
-    final File? fileObj = (!kIsWeb && file.localPath != null) ? File(file.localPath!) : null;
-    if (!hasBytes && (fileObj == null || !fileObj.existsSync())) return false;
+    final hasPath = !kIsWeb && file.localPath != null && await canReadFileOrContent(file.localPath!);
+    if (!hasBytes && !hasPath) return false;
 
+    final int effectiveSize = hasBytes
+        ? file.bytes!.length
+        : (file.size > 0 ? file.size : await resolveFileOrContentSize(file.localPath!));
     final cleanPin = pin.replaceAll(RegExp(r'\s+|-'), '');
 
     // 1. Try high-speed WebRTC DataChannel first (works directly on same Wi-Fi & over internet!)
@@ -567,12 +631,21 @@ class SmartRouter {
                 bytes: file.bytes!,
                 sessionId: sessionId,
                 metadata: file,
+                fileIndex: fileIndex,
+                totalFiles: totalFiles,
+                batchOffsetBytes: batchOffsetBytes,
+                batchTotalBytes: batchTotalBytes,
                 onProgress: onProgress,
               )
-            : await _webRtcService.streamFile(
-                file: fileObj!,
+            : await _webRtcService.streamStream(
+                byteStream: openFileOrContentStream(file.localPath!),
+                fileSize: effectiveSize,
                 sessionId: sessionId,
                 metadata: file,
+                fileIndex: fileIndex,
+                totalFiles: totalFiles,
+                batchOffsetBytes: batchOffsetBytes,
+                batchTotalBytes: batchTotalBytes,
                 onProgress: onProgress,
               );
         if (ok) return true;
@@ -584,7 +657,6 @@ class SmartRouter {
     // 2. Fall back to Cloud Relay (Bypasses carrier CGNAT/firewalls)
     debugPrint('[SmartRouter] WebRTC unreachable. Streaming file via Cloud Relay for PIN $cleanPin...');
     final topic = '${SignalingRelayService.topicPrefix}_pin_$cleanPin';
-    final int totalSize = hasBytes ? file.bytes!.length : await fileObj!.length();
     final fileUrl = hasBytes
         ? await _signalingRelay.uploadFileBytes(
             topic: topic,
@@ -594,8 +666,8 @@ class SmartRouter {
           )
         : await _signalingRelay.uploadFileStream(
             topic: topic,
-            byteStream: fileObj!.openRead(),
-            totalBytes: totalSize,
+            byteStream: openFileOrContentStream(file.localPath!),
+            totalBytes: effectiveSize,
             fileName: file.name,
             onProgress: (sent, total) => onProgress(sent),
           );
@@ -608,7 +680,7 @@ class SmartRouter {
           'ts': DateTime.now().millisecondsSinceEpoch,
           'url': fileUrl,
           'fileName': file.name,
-          'fileSize': totalSize,
+          'fileSize': effectiveSize,
           'sessionId': sessionId,
         },
       );
