@@ -164,7 +164,6 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     lastSeen: DateTime.now(),
   );
   SmartRouter? _smartRouter;
-  final WebRtcService _webRtcService = WebRtcService();
   final CryptoService _cryptoService = CryptoService();
   final KeychainService _keychainService = KeychainService();
   final TransferManager _transferManager = TransferManager();
@@ -524,28 +523,8 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
         if (mounted) setState(() {});
       });
 
-      _webRtcService.connectionStateStream.listen((state) {
+      router.webRtcService.connectionStateStream.listen((state) {
         if (mounted) setState(() => _rtcState = state);
-      });
-
-      _webRtcService.receivedTextStream.listen((text) {
-        if (mounted) {
-          final hasUrl = ReceivedItem.extractUrl(text) != null;
-          final item = ReceivedItem(
-            id: 'msg_${DateTime.now().millisecondsSinceEpoch}',
-            senderAlias: 'Remote Peer',
-            content: text,
-            type: hasUrl ? ReceivedItemType.link : ReceivedItemType.text,
-          );
-          setState(() => _receivedItems.insert(0, item));
-          _showNotification(
-            'Received: $text',
-            action: SnackBarAction(
-              label: 'Copy',
-              onPressed: () => Clipboard.setData(ClipboardData(text: text)),
-            ),
-          );
-        }
       });
     } catch (e, stack) {
       debugPrint('[InitDeviceError] $e\n$stack');
@@ -557,7 +536,6 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
   @override
   void dispose() {
     _smartRouter?.dispose();
-    _webRtcService.dispose();
     _transferManager.dispose();
     _textShareController.dispose();
     super.dispose();
@@ -568,14 +546,18 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
     if (files.isNotEmpty) {
       final List<SharedFileMetadata> newFiles = [];
       for (var f in files) {
-        final size = f.lengthSync() ?? (await f.length()) ?? 0;
+        final Uint8List? bytes = kIsWeb ? await f.readAsBytes() : null;
+        final int size = kIsWeb
+            ? (bytes?.length ?? (await f.length()) ?? 0)
+            : (f.lengthSync() ?? (await f.length()) ?? 0);
         newFiles.add(
           SharedFileMetadata(
             id: DateTime.now().microsecondsSinceEpoch.toString(),
             name: f.name,
             size: size,
             mimeType: f.extension ?? 'application/octet-stream',
-            localPath: f.path,
+            localPath: kIsWeb ? null : f.path,
+            bytes: bytes,
           ),
         );
       }
@@ -679,10 +661,11 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       return;
     }
 
-    // 1. If WebRTC is already connected, beam immediately over WebRTC
-    if (_webRtcService.isConnected) {
+    // 1. If WebRTC is already connected on SmartRouter, beam immediately over WebRTC
+    final activeRtc = _smartRouter?.webRtcService;
+    if (activeRtc != null && activeRtc.isConnected) {
       try {
-        await _webRtcService.sendText(textToSend);
+        await activeRtc.sendText(textToSend);
         _textShareController.clear();
         _showNotification('Beam dispatched via WebRTC!');
         return;
@@ -781,27 +764,94 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       return;
     }
 
-    // Case C: No devices detected yet -> Prompt to connect
+    // Case C: No devices detected yet -> Prompt to send via 6-Digit PIN or connect
     showDialog(
       context: context,
       builder: (dialogContext) => AlertDialog(
         backgroundColor: Theme.of(context).colorScheme.surface,
-        title: const Text('No Recipient Connected'),
-        content: const Text(
-          'No nearby or trusted device is connected yet.\n\nConnect to your peer using "Connect IP", "Pair Device", or tap Send next to a device once detected.',
-          style: TextStyle(fontSize: 13, color: Colors.grey),
+        title: const Text('Beam to Peer'),
+        content: Text(
+          kIsWeb
+              ? 'No paired device is active yet.\n\nEnter the receiver’s 6-digit PIN to beam this text/link directly via WebRTC, or pair a device in the Devices tab.'
+              : 'No nearby or trusted device is connected yet.\n\nBeam directly using a 6-digit PIN, or connect to your peer using "Connect by IP" or "Pair Device".',
+          style: const TextStyle(fontSize: 13, color: Colors.grey),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('OK'),
+            child: const Text('Cancel'),
           ),
-          ElevatedButton(
+          if (!kIsWeb)
+            TextButton(
+              onPressed: () {
+                Navigator.pop(dialogContext);
+                _showDirectIpConnectDialog();
+              },
+              child: const Text('Connect by IP'),
+            ),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.pin_rounded, size: 16),
+            label: const Text('Beam via PIN'),
             onPressed: () {
               Navigator.pop(dialogContext);
-              _showDirectIpConnectDialog();
+              _showBeamTextByPinDialog(textToSend);
             },
-            child: const Text('Connect by IP'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showBeamTextByPinDialog(String textToSend) {
+    final pinController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: Theme.of(context).colorScheme.surface,
+        title: const Text('Beam Text / Link via PIN'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Enter the 6-digit PIN displayed on the receiver’s Receive tab:',
+              style: TextStyle(color: Colors.grey, fontSize: 13),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: pinController,
+              decoration: const InputDecoration(
+                labelText: '6-Digit Receiver PIN',
+                hintText: 'e.g. 117977',
+                border: OutlineInputBorder(),
+              ),
+              keyboardType: TextInputType.number,
+              style: const TextStyle(fontSize: 20, letterSpacing: 2, fontWeight: FontWeight.bold),
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.send_rounded, size: 16),
+            label: const Text('Beam Now'),
+            onPressed: () async {
+              final pin = pinController.text.trim();
+              if (pin.isEmpty || _smartRouter == null) return;
+              Navigator.pop(dialogContext);
+              _showNotification('Beaming to PIN $pin...');
+              final ok = await _smartRouter!.sendTextToPin(pin: pin, text: textToSend);
+              if (ok) {
+                _textShareController.clear();
+                _showNotification('Beamed to PIN $pin!');
+              } else {
+                _showNotification('Failed to reach PIN $pin. Check PIN and try again.');
+              }
+            },
           ),
         ],
       ),
@@ -1580,7 +1630,7 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
         break;
       case WebRtcConnectionState.disconnected:
         color = Colors.blueAccent;
-        label = 'Wi-Fi Radar Online';
+        label = kIsWeb ? 'WebRTC P2P Ready' : 'Wi-Fi Radar Online';
         break;
     }
 
@@ -1676,83 +1726,100 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                 children: [
                   Row(
                     children: [
-                      const Icon(Icons.radar_rounded, color: Colors.blueAccent, size: 20),
+                      Icon(
+                        kIsWeb ? Icons.public_rounded : Icons.radar_rounded,
+                        color: Colors.blueAccent,
+                        size: 20,
+                      ),
                       const SizedBox(width: 8),
-                      const Expanded(
+                      Expanded(
                         child: Text(
-                          'Nearby Devices (LAN Direct)',
-                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                          kIsWeb ? 'Web / PWA P2P Mode' : 'Nearby Devices (LAN Direct)',
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
                       const SizedBox(width: 8),
                       Chip(
                         label: Text(
-                          '${_discoveredLanPeers.length} Found',
+                          kIsWeb ? 'WebRTC Ready' : '${_discoveredLanPeers.length} Found',
                           style: const TextStyle(fontSize: 11, color: Colors.greenAccent),
                         ),
                         visualDensity: VisualDensity.compact,
                       ),
                     ],
                   ),
-                  if (_localDevice.lanIps.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8, bottom: 4),
-                      child: Row(
-                        children: [
-                          Icon(Icons.wifi_rounded, size: 14, color: Colors.grey[400]),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              'Your IP: ${_localDevice.lanIps.join(", ")}',
-                              style: TextStyle(color: Colors.grey[400], fontSize: 12),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          TextButton.icon(
-                            style: TextButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(horizontal: 8),
-                            ),
-                            icon: const Icon(Icons.add_link_rounded, size: 16),
-                            label: const Text('Connect IP', style: TextStyle(fontSize: 12)),
-                            onPressed: _showDirectIpConnectDialog,
-                          ),
-                        ],
+                  if (kIsWeb) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      'Browser security restricts raw UDP LAN scans. Select files below and use "Send via PIN" for instant P2P transfers to Android, PC Software, or another Browser—or pair a device in the Devices tab.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).brightness == Brightness.dark
+                            ? const Color(0xFF94A3B8)
+                            : const Color(0xFF64748B),
                       ),
                     ),
-                  const SizedBox(height: 12),
-                  if (_discoveredLanPeers.isEmpty)
-                    const RadarPulseWidget()
-                  else
-                    ListView.builder(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      itemCount: _discoveredLanPeers.length,
-                      itemBuilder: (context, index) {
-                        final peer = _discoveredLanPeers[index];
-                        return ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: CircleAvatar(
-                            backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
-                            child: Icon(_getPlatformIcon(peer.platform), size: 20),
-                          ),
-                          title: Text(peer.alias, style: const TextStyle(fontWeight: FontWeight.bold)),
-                          subtitle: Text(
-                            '${peer.lanIps.join(", ")} • 100+ MB/s Direct',
-                            style: const TextStyle(color: Colors.greenAccent, fontSize: 11),
-                          ),
-                          trailing: ElevatedButton.icon(
-                            icon: const Icon(Icons.send_rounded, size: 14),
-                            label: const Text('Send'),
-                            onPressed: () {
-                              HapticFeedback.lightImpact();
-                              _sendToDevice(peer);
-                            },
-                          ),
-                        );
-                      },
-                    ),
+                  ] else ...[
+                    if (_localDevice.lanIps.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8, bottom: 4),
+                        child: Row(
+                          children: [
+                            Icon(Icons.wifi_rounded, size: 14, color: Colors.grey[400]),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                'Your IP: ${_localDevice.lanIps.join(", ")}',
+                                style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            TextButton.icon(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                              ),
+                              icon: const Icon(Icons.add_link_rounded, size: 16),
+                              label: const Text('Connect IP', style: TextStyle(fontSize: 12)),
+                              onPressed: _showDirectIpConnectDialog,
+                            ),
+                          ],
+                        ),
+                      ),
+                    const SizedBox(height: 12),
+                    if (_discoveredLanPeers.isEmpty)
+                      const RadarPulseWidget()
+                    else
+                      ListView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        itemCount: _discoveredLanPeers.length,
+                        itemBuilder: (context, index) {
+                          final peer = _discoveredLanPeers[index];
+                          return ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: CircleAvatar(
+                              backgroundColor: Theme.of(context).colorScheme.primary.withValues(alpha: 0.2),
+                              child: Icon(_getPlatformIcon(peer.platform), size: 20),
+                            ),
+                            title: Text(peer.alias, style: const TextStyle(fontWeight: FontWeight.bold)),
+                            subtitle: Text(
+                              '${peer.lanIps.join(", ")} • 100+ MB/s Direct',
+                              style: const TextStyle(color: Colors.greenAccent, fontSize: 11),
+                            ),
+                            trailing: ElevatedButton.icon(
+                              icon: const Icon(Icons.send_rounded, size: 14),
+                              label: const Text('Send'),
+                              onPressed: () {
+                                HapticFeedback.lightImpact();
+                                _sendToDevice(peer);
+                              },
+                            ),
+                          );
+                        },
+                      ),
+                  ],
                 ],
               ),
             ),
@@ -2001,13 +2068,22 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Local Wi-Fi Receiver Banner
-          const Card(
+          // Local Wi-Fi / WebRTC Receiver Banner
+          Card(
             child: ListTile(
-              leading: Icon(Icons.wifi_tethering_rounded, color: Colors.greenAccent),
-              title: Text('Local Wi-Fi Server Active'),
-              subtitle: Text('Port 53317 • Ready to receive from any nearby device'),
-              trailing: Chip(label: Text('LAN Ready', style: TextStyle(color: Colors.greenAccent, fontSize: 11))),
+              leading: const Icon(Icons.wifi_tethering_rounded, color: Colors.greenAccent),
+              title: Text(kIsWeb ? 'WebRTC P2P Receiver Active' : 'Local Wi-Fi Server Active'),
+              subtitle: Text(
+                kIsWeb
+                    ? 'Listening on Signaling Relay • Share PIN below to receive from PC, Android, or Web'
+                    : 'Port 53317 • Ready to receive from any nearby device',
+              ),
+              trailing: Chip(
+                label: Text(
+                  kIsWeb ? 'P2P Ready' : 'LAN Ready',
+                  style: const TextStyle(color: Colors.greenAccent, fontSize: 11),
+                ),
+              ),
             ),
           ),
           const SizedBox(height: 20),
@@ -2611,24 +2687,25 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                         style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                       ),
                     ),
-                    ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                      ),
-                      icon: const Icon(Icons.edit_location_alt_rounded, size: 16),
-                      label: const Text('Change'),
-                      onPressed: () async {
-                        final selectedPath = await FilePicker.getDirectoryPath();
-                        if (selectedPath != null && selectedPath.isNotEmpty) {
-                          await _keychainService.saveDownloadDirectory(selectedPath);
-                          if (mounted) {
-                            setState(() => _currentDownloadDir = selectedPath);
-                            _showNotification('Download location updated: $selectedPath');
+                    if (!kIsWeb)
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        ),
+                        icon: const Icon(Icons.edit_location_alt_rounded, size: 16),
+                        label: const Text('Change'),
+                        onPressed: () async {
+                          final selectedPath = await FilePicker.getDirectoryPath();
+                          if (selectedPath != null && selectedPath.isNotEmpty) {
+                            await _keychainService.saveDownloadDirectory(selectedPath);
+                            if (mounted) {
+                              setState(() => _currentDownloadDir = selectedPath);
+                              _showNotification('Download location updated: $selectedPath');
+                            }
                           }
-                        }
-                      },
-                    ),
+                        },
+                      ),
                   ],
                 ),
                 const SizedBox(height: 8),
@@ -2642,7 +2719,9 @@ class _AetherDropHomeScreenState extends State<AetherDropHomeScreen> {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    _currentDownloadDir.isNotEmpty ? _currentDownloadDir : 'Default Downloads Directory',
+                    kIsWeb
+                        ? 'Managed automatically by your Browser (Downloads folder)'
+                        : (_currentDownloadDir.isNotEmpty ? _currentDownloadDir : 'Default Downloads Directory'),
                     style: const TextStyle(fontSize: 12, color: Colors.grey),
                     overflow: TextOverflow.ellipsis,
                     maxLines: 2,

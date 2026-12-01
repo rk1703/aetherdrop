@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'platform/signaling_transport.dart';
 
 typedef SignalMessageCallback = void Function(Map<String, dynamic> message);
 
@@ -9,19 +9,21 @@ class SignalingRelayService {
   static const String serverHost = 'https://ntfy.sh';
   static const String topicPrefix = 'aether_v1';
 
-  final HttpClient _client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 10);
+  static const String _slotDevice = 'device';
+  static const String _slotReceivePin = 'receive_pin';
+  static const String _slotSendPin = 'send_pin';
+
+  final SignalingTransport _transport = createSignalingTransport();
 
   bool _isDisposed = false;
-  HttpClientRequest? _deviceListenerRequest;
-  HttpClientRequest? _pinListenerRequest;
-
   SignalMessageCallback? _onDeviceMessage;
-  SignalMessageCallback? _onPinMessage;
+  SignalMessageCallback? _onReceivePinMessage;
+  SignalMessageCallback? _onSendPinMessage;
 
   String? _currentDeviceId;
   String? get currentDeviceId => _currentDeviceId;
-  String? _currentPin;
+  String? _currentReceivePin;
+  String? _currentSendPin;
   final Set<String> _processedMessageIds = {};
 
   /// Start listening for signals directed to this device's ID
@@ -32,32 +34,56 @@ class SignalingRelayService {
     _currentDeviceId = deviceId;
     _onDeviceMessage = onMessage;
     _listenToTopic(
+      slotKey: _slotDevice,
       topic: '${topicPrefix}_node_$deviceId',
-      isDeviceListener: true,
+      onDecoded: (msg) => _onDeviceMessage?.call(msg),
+      shouldContinue: () => !_isDisposed && _currentDeviceId == deviceId,
     );
   }
 
-  /// Listen to temporary 6-digit PIN topic for ad-hoc internet transfers
+  /// Listen to temporary 6-digit PIN topic for ad-hoc incoming transfers
   void listenToPin({
     required String pin,
     required SignalMessageCallback onMessage,
   }) {
     final cleanPin = pin.replaceAll(RegExp(r'\s+|-'), '');
-    _currentPin = cleanPin;
-    _onPinMessage = onMessage;
+    _currentReceivePin = cleanPin;
+    _onReceivePinMessage = onMessage;
     _listenToTopic(
+      slotKey: _slotReceivePin,
       topic: '${topicPrefix}_pin_$cleanPin',
-      isDeviceListener: false,
+      onDecoded: (msg) => _onReceivePinMessage?.call(msg),
+      shouldContinue: () => !_isDisposed && _currentReceivePin == cleanPin,
     );
   }
 
   void stopListeningToPin() {
-    _currentPin = null;
-    _onPinMessage = null;
-    try {
-      _pinListenerRequest?.abort();
-    } catch (_) {}
-    _pinListenerRequest = null;
+    _currentReceivePin = null;
+    _onReceivePinMessage = null;
+    _transport.stopTopicListener(_slotReceivePin);
+  }
+
+  /// Listen to a remote peer's 6-digit PIN topic while initiating a transfer or pairing,
+  /// without disturbing this device's own incoming Receive PIN listener.
+  void listenToSendPin({
+    required String pin,
+    required SignalMessageCallback onMessage,
+  }) {
+    final cleanPin = pin.replaceAll(RegExp(r'\s+|-'), '');
+    _currentSendPin = cleanPin;
+    _onSendPinMessage = onMessage;
+    _listenToTopic(
+      slotKey: _slotSendPin,
+      topic: '${topicPrefix}_pin_$cleanPin',
+      onDecoded: (msg) => _onSendPinMessage?.call(msg),
+      shouldContinue: () => !_isDisposed && _currentSendPin == cleanPin,
+    );
+  }
+
+  void stopListeningToSendPin() {
+    _currentSendPin = null;
+    _onSendPinMessage = null;
+    _transport.stopTopicListener(_slotSendPin);
   }
 
   /// Send a signal payload to a remote device by deviceId
@@ -84,183 +110,112 @@ class SignalingRelayService {
     required String topic,
     required Map<String, dynamic> message,
   }) async {
-    if (kIsWeb) return false;
-    try {
-      final uri = Uri.parse('$serverHost/$topic');
-      final request = await _client.postUrl(uri);
-      request.headers.contentType = ContentType.json;
-      final jsonBody = jsonEncode(message);
-      request.add(utf8.encode(jsonBody));
-      final response = await request.close().timeout(const Duration(seconds: 8));
-      await response.drain();
-      return response.statusCode == 200;
-    } catch (e) {
-      debugPrint('[SignalingRelay] Error sending signal to $topic: $e');
-      return false;
-    }
+    final uri = '$serverHost/$topic';
+    return await _transport.postJson(uri, message);
   }
 
-  /// Upload a file attachment to a topic and return the downloadable attachment URL
-  Future<String?> uploadFileAttachment({
+  /// Upload raw bytes to a topic and return the downloadable attachment URL (works on Web & Native)
+  Future<String?> uploadFileBytes({
     required String topic,
-    required File file,
+    required Uint8List bytes,
     required String fileName,
     Function(int sentBytes, int totalBytes)? onProgress,
   }) async {
-    if (kIsWeb) return null;
-    try {
-      final uri = Uri.parse('$serverHost/$topic');
-      final request = await _client.putUrl(uri);
-      request.headers.set('Filename', fileName);
-
-      final totalBytes = await file.length();
-      request.contentLength = totalBytes;
-
-      final stream = file.openRead();
-      int sent = 0;
-      await for (final chunk in stream) {
-        request.add(chunk);
-        sent += chunk.length;
-        onProgress?.call(sent, totalBytes);
-      }
-
-      final response = await request.close().timeout(const Duration(minutes: 5));
-      if (response.statusCode != 200) {
-        await response.drain();
-        return null;
-      }
-
-      final responseBody = await response.transform(utf8.decoder).join();
-      final parsed = jsonDecode(responseBody) as Map<String, dynamic>;
-      final att = parsed['attachment'] as Map<String, dynamic>?;
-      return att?['url'] as String?;
-    } catch (e) {
-      debugPrint('[SignalingRelay] uploadFileAttachment error to $topic: $e');
-      return null;
-    }
+    return await _transport.putBytes(
+      url: '$serverHost/$topic',
+      bytes: bytes,
+      fileName: fileName,
+      onProgress: onProgress,
+    );
   }
 
-  /// Download a file attachment from the relay directly to disk
+  /// Upload a file stream to a topic and return the downloadable attachment URL (Native)
+  Future<String?> uploadFileStream({
+    required String topic,
+    required Stream<List<int>> byteStream,
+    required int totalBytes,
+    required String fileName,
+    Function(int sentBytes, int totalBytes)? onProgress,
+  }) async {
+    return await _transport.putStream(
+      url: '$serverHost/$topic',
+      byteStream: byteStream,
+      totalBytes: totalBytes,
+      fileName: fileName,
+      onProgress: onProgress,
+    );
+  }
+
+  /// Download a file attachment from the relay directly to disk (Native)
   Future<bool> downloadFileAttachment({
     required String url,
     required String targetFilePath,
     Function(int receivedBytes, int totalBytes)? onProgress,
   }) async {
-    if (kIsWeb) return false;
-    try {
-      final uri = Uri.parse(url);
-      final request = await _client.getUrl(uri);
-      final response = await request.close().timeout(const Duration(minutes: 5));
-      if (response.statusCode != 200) return false;
-
-      final totalBytes = response.contentLength;
-      final file = File(targetFilePath);
-      final sink = file.openWrite();
-      int received = 0;
-
-      await for (final chunk in response) {
-        sink.add(chunk);
-        received += chunk.length;
-        onProgress?.call(received, totalBytes > 0 ? totalBytes : received);
-      }
-
-      await sink.flush();
-      await sink.close();
-      return true;
-    } catch (e) {
-      debugPrint('[SignalingRelay] downloadFileAttachment error: $e');
-      return false;
-    }
+    return await _transport.downloadToFile(
+      url: url,
+      targetFilePath: targetFilePath,
+      onProgress: onProgress,
+    );
   }
 
   void _listenToTopic({
+    required String slotKey,
     required String topic,
-    required bool isDeviceListener,
-  }) async {
-    if (kIsWeb || _isDisposed) return;
+    required SignalMessageCallback onDecoded,
+    required bool Function() shouldContinue,
+  }) {
+    if (_isDisposed) return;
 
-    while (!_isDisposed) {
-      if (!isDeviceListener && _currentPin == null) break;
+    final ndjsonUrl = '$serverHost/$topic/json?since=30s';
+    final sseUrl = '$serverHost/$topic/sse?since=30s';
 
-      try {
-        // Query recent messages (?since=30s) to eliminate connection race conditions
-        final uri = Uri.parse('$serverHost/$topic/json?since=30s');
-        final request = await _client.getUrl(uri);
-        request.headers.set(HttpHeaders.acceptHeader, 'application/x-ndjson');
-
-        if (isDeviceListener) {
-          _deviceListenerRequest = request;
-        } else {
-          _pinListenerRequest = request;
-        }
-
-        final response = await request.close();
-        if (response.statusCode != 200) {
-          await Future.delayed(const Duration(seconds: 3));
-          continue;
-        }
-
-        final lines = response
-            .transform(utf8.decoder)
-            .transform(const LineSplitter());
-
-        await for (final line in lines) {
-          if (_isDisposed) break;
-          if (!isDeviceListener && _currentPin == null) break;
-          if (line.trim().isEmpty) continue;
-
-          try {
-            final parsed = jsonDecode(line) as Map<String, dynamic>;
-            if (parsed['event'] == 'message' && parsed['message'] != null) {
-              final msgId = parsed['id'] as String?;
-              if (msgId != null) {
-                if (_processedMessageIds.contains(msgId)) continue;
-                _processedMessageIds.add(msgId);
-                if (_processedMessageIds.length > 500) {
-                  _processedMessageIds.remove(_processedMessageIds.first);
-                }
-              }
-              final payloadRaw = parsed['message'];
-              Map<String, dynamic>? signalMsg;
-              if (payloadRaw is Map<String, dynamic>) {
-                signalMsg = payloadRaw;
-              } else if (payloadRaw is String) {
-                final trimmed = payloadRaw.trim();
-                if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-                  try {
-                    signalMsg = jsonDecode(trimmed) as Map<String, dynamic>;
-                  } catch (_) {}
-                }
-              }
-
-              if (signalMsg != null) {
-                if (isDeviceListener) {
-                  _onDeviceMessage?.call(signalMsg);
-                } else {
-                  _onPinMessage?.call(signalMsg);
-                }
+    _transport.startTopicListener(
+      slotKey: slotKey,
+      sseUrl: sseUrl,
+      ndjsonUrl: ndjsonUrl,
+      shouldContinue: shouldContinue,
+      onJsonMessage: (line) {
+        try {
+          final parsed = jsonDecode(line) as Map<String, dynamic>;
+          if (parsed['event'] == 'message' && parsed['message'] != null) {
+            final msgId = parsed['id'] as String?;
+            if (msgId != null) {
+              if (_processedMessageIds.contains(msgId)) return;
+              _processedMessageIds.add(msgId);
+              if (_processedMessageIds.length > 500) {
+                _processedMessageIds.remove(_processedMessageIds.first);
               }
             }
-          } catch (e) {
-            debugPrint('[SignalingRelay] Parsing error: $e');
+            final payloadRaw = parsed['message'];
+            Map<String, dynamic>? signalMsg;
+            if (payloadRaw is Map<String, dynamic>) {
+              signalMsg = payloadRaw;
+            } else if (payloadRaw is String) {
+              final trimmed = payloadRaw.trim();
+              if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+                try {
+                  signalMsg = jsonDecode(trimmed) as Map<String, dynamic>;
+                } catch (_) {}
+              }
+            }
+
+            if (signalMsg != null) {
+              onDecoded(signalMsg);
+            }
           }
+        } catch (e) {
+          debugPrint('[SignalingRelay] Parsing error: $e');
         }
-      } catch (e) {
-        if (_isDisposed) break;
-        // Reconnection backoff
-        await Future.delayed(const Duration(seconds: 2));
-      }
-    }
+      },
+    );
   }
 
   void dispose() {
     _isDisposed = true;
     _onDeviceMessage = null;
-    _onPinMessage = null;
-    try {
-      _deviceListenerRequest?.abort();
-      _pinListenerRequest?.abort();
-    } catch (_) {}
-    _client.close(force: true);
+    _onReceivePinMessage = null;
+    _onSendPinMessage = null;
+    _transport.dispose();
   }
 }

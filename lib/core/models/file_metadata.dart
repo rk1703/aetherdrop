@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 class SharedFileMetadata {
   final String id;
   final String name;
@@ -5,6 +7,7 @@ class SharedFileMetadata {
   final String mimeType;
   final String? sha256;
   final String? localPath;
+  final Uint8List? bytes;
 
   const SharedFileMetadata({
     required this.id,
@@ -13,6 +16,7 @@ class SharedFileMetadata {
     required this.mimeType,
     this.sha256,
     this.localPath,
+    this.bytes,
   });
 
   Map<String, dynamic> toJson() {

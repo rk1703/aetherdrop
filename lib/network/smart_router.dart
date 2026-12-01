@@ -9,6 +9,7 @@ import '../features/identity/pairing_service.dart';
 import 'lan/local_server.dart';
 import 'lan/lan_client.dart';
 import 'lan/lan_discovery_service.dart';
+import 'platform/web_download.dart';
 import 'signaling_relay_service.dart';
 import 'webrtc_service.dart';
 
@@ -19,6 +20,8 @@ class SmartRouter {
   late final LanClient? _lanClient;
   final WebRtcService _webRtcService = WebRtcService();
   final SignalingRelayService _signalingRelay = SignalingRelayService();
+
+  String? _activeWebRtcTargetKey;
 
   List<Device> _nearbyLanDevices = [];
   List<Device> get nearbyLanDevices => _nearbyLanDevices;
@@ -66,22 +69,23 @@ class SmartRouter {
         localPort: LocalHttpServer.defaultPort,
       );
       _lanClient = LanClient();
-
-      _webRtcService.onFileProgress = (sessionId, fileName, receivedBytes, totalBytes) {
-        onFileProgress?.call(sessionId, fileName, receivedBytes, totalBytes);
-      };
-      _webRtcService.onFileCompleted = (sessionId, fileName, savedPath, totalBytes) {
-        onFileCompleted?.call(sessionId, fileName, savedPath, totalBytes);
-      };
-      _webRtcService.getDownloadDirectory = getDownloadDirectory;
-      _webRtcService.receivedTextStream.listen((text) {
-        onTextReceived?.call('Remote Peer (WAN)', text);
-      });
     } else {
       _localServer = null;
       _lanDiscovery = null;
       _lanClient = null;
     }
+
+    // Wire WebRTC callbacks on ALL platforms (including Web / PWA)
+    _webRtcService.onFileProgress = (sessionId, fileName, receivedBytes, totalBytes) {
+      onFileProgress?.call(sessionId, fileName, receivedBytes, totalBytes);
+    };
+    _webRtcService.onFileCompleted = (sessionId, fileName, savedPath, totalBytes) {
+      onFileCompleted?.call(sessionId, fileName, savedPath, totalBytes);
+    };
+    _webRtcService.getDownloadDirectory = getDownloadDirectory;
+    _webRtcService.receivedTextStream.listen((text) {
+      onTextReceived?.call('Remote Peer (WAN)', text);
+    });
   }
 
   Future<void> initialize() async {
@@ -99,20 +103,17 @@ class SmartRouter {
       }
     }
 
-    // Start listening on Signaling Relay for Internet / WAN transfers
-    if (!kIsWeb) {
-      _signalingRelay.startListening(
-        deviceId: localDevice.id,
-        onMessage: (msg) async {
-          await _handleIncomingSignal(msg);
-        },
-      );
-    }
+    // Start listening on Signaling Relay for Internet / WebRTC transfers (Native & Web)
+    _signalingRelay.startListening(
+      deviceId: localDevice.id,
+      onMessage: (msg) async {
+        await _handleIncomingSignal(msg);
+      },
+    );
   }
 
   /// Listen to temporary 6-digit PIN topic on Signaling Relay (for Receiver)
   void listenToPin(String pin) {
-    if (kIsWeb) return;
     final cleanPin = pin.replaceAll(RegExp(r'\s+|-'), '');
     _signalingRelay.listenToPin(
       pin: cleanPin,
@@ -131,15 +132,20 @@ class SmartRouter {
     final senderId = msg['from'] as String?;
     if (senderId == localDevice.id) return;
     final type = msg['type'] as String?;
+    final ts = msg['ts'] as int?;
+    final isStaleSignal = ts != null && (DateTime.now().millisecondsSinceEpoch - ts).abs() > 45000;
 
     if (type == 'OFFER') {
+      if (isStaleSignal) return;
       final sdp = msg['sdp'] as String?;
       if (sdp != null) {
+        _activeWebRtcTargetKey = replyPin != null ? 'pin_$replyPin' : (senderId ?? 'incoming');
         await _webRtcService.initializePeerConnection(
           onIceCandidate: (candidate) {
             final candMsg = {
               'type': 'CANDIDATE',
               'from': localDevice.id,
+              'ts': DateTime.now().millisecondsSinceEpoch,
               'candidate': candidate.candidate,
               'sdpMid': candidate.sdpMid,
               'sdpMLineIndex': candidate.sdpMLineIndex,
@@ -160,6 +166,7 @@ class SmartRouter {
         final ansMsg = {
           'type': 'ANSWER',
           'from': localDevice.id,
+          'ts': DateTime.now().millisecondsSinceEpoch,
           'sdp': answerDesc.sdp,
         };
         if (replyPin != null) {
@@ -173,12 +180,14 @@ class SmartRouter {
         }
       }
     } else if (type == 'ANSWER') {
+      if (isStaleSignal) return;
       final sdp = msg['sdp'] as String?;
       if (sdp != null) {
         final answerDesc = RTCSessionDescription(sdp, 'answer');
         await _webRtcService.setRemoteAnswer(answerDesc);
       }
     } else if (type == 'CANDIDATE') {
+      if (isStaleSignal) return;
       final candidateStr = msg['candidate'] as String?;
       final sdpMid = msg['sdpMid'] as String?;
       final sdpMLineIndex = msg['sdpMLineIndex'] as int?;
@@ -211,12 +220,32 @@ class SmartRouter {
           debugPrint('[SmartRouter] Error handling PAIR_PAYLOAD: $e');
         }
       }
+    } else if (type == 'RELAY_TEXT') {
+      if (isStaleSignal) return;
+      final text = msg['text'] as String?;
+      final senderAlias = msg['alias'] as String? ?? 'Remote Peer (Relay)';
+      if (text != null && text.isNotEmpty) {
+        onTextReceived?.call(senderAlias, text);
+      }
     } else if (type == 'RELAY_FILE_OFFER') {
+      if (isStaleSignal) return;
       final fileUrl = msg['url'] as String?;
       final fileName = msg['fileName'] as String? ?? 'received_file';
       final fileSize = msg['fileSize'] as int? ?? 0;
       final sessionId = msg['sessionId'] as String? ?? 'relay_${DateTime.now().millisecondsSinceEpoch}';
       if (fileUrl != null && fileUrl.isNotEmpty) {
+        if (kIsWeb) {
+          onFileProgress?.call(sessionId, fileName, (fileSize * 0.5).round(), fileSize);
+          final savedLabel = await downloadUrlToBrowser(fileUrl, fileName);
+          onFileCompleted?.call(
+            sessionId,
+            fileName,
+            savedLabel.isNotEmpty ? savedLabel : 'Browser Downloads',
+            fileSize,
+          );
+          return;
+        }
+
         String targetDir = '';
         if (getDownloadDirectory != null) {
           targetDir = await getDownloadDirectory!();
@@ -257,7 +286,9 @@ class SmartRouter {
 
   /// Connect to a remote peer via WebRTC using deviceId signaling
   Future<bool> connectWebRtc(String targetDeviceId) async {
-    if (_webRtcService.isConnected) return true;
+    final targetKey = 'dev_$targetDeviceId';
+    if (_webRtcService.isConnected && _activeWebRtcTargetKey == targetKey) return true;
+    _activeWebRtcTargetKey = targetKey;
 
     final completer = Completer<bool>();
     StreamSubscription? sub;
@@ -278,6 +309,7 @@ class SmartRouter {
             message: {
               'type': 'CANDIDATE',
               'from': localDevice.id,
+              'ts': DateTime.now().millisecondsSinceEpoch,
               'candidate': candidate.candidate,
               'sdpMid': candidate.sdpMid,
               'sdpMLineIndex': candidate.sdpMLineIndex,
@@ -292,6 +324,7 @@ class SmartRouter {
         message: {
           'type': 'OFFER',
           'from': localDevice.id,
+          'ts': DateTime.now().millisecondsSinceEpoch,
           'alias': localDevice.alias,
           'sdp': offer.sdp,
         },
@@ -313,7 +346,9 @@ class SmartRouter {
   /// Connect to a remote peer via WebRTC using a 6-digit PIN
   Future<bool> connectWebRtcByPin(String pin) async {
     final cleanPin = pin.replaceAll(RegExp(r'\s+|-'), '');
-    if (_webRtcService.isConnected) return true;
+    final targetKey = 'pin_$cleanPin';
+    if (_webRtcService.isConnected && _activeWebRtcTargetKey == targetKey) return true;
+    _activeWebRtcTargetKey = targetKey;
 
     final completer = Completer<bool>();
     StreamSubscription? sub;
@@ -327,7 +362,7 @@ class SmartRouter {
     });
 
     try {
-      _signalingRelay.listenToPin(
+      _signalingRelay.listenToSendPin(
         pin: cleanPin,
         onMessage: (msg) async {
           if (msg['from'] == localDevice.id) return;
@@ -342,6 +377,7 @@ class SmartRouter {
             message: {
               'type': 'CANDIDATE',
               'from': localDevice.id,
+              'ts': DateTime.now().millisecondsSinceEpoch,
               'candidate': candidate.candidate,
               'sdpMid': candidate.sdpMid,
               'sdpMLineIndex': candidate.sdpMLineIndex,
@@ -356,6 +392,7 @@ class SmartRouter {
         message: {
           'type': 'OFFER',
           'from': localDevice.id,
+          'ts': DateTime.now().millisecondsSinceEpoch,
           'alias': localDevice.alias,
           'sdp': offer.sdp,
         },
@@ -400,20 +437,20 @@ class SmartRouter {
     return null;
   }
 
-  /// Stream a file to a recipient: automatically selects fast LAN or WebRTC WAN
+  /// Stream a file to a recipient: automatically selects fast LAN, WebRTC WAN, or Cloud Relay
   Future<bool> streamFileToDevice({
     required Device targetDevice,
     required SharedFileMetadata file,
     required String sessionId,
     required Function(int sentBytes) onProgress,
   }) async {
-    if (file.localPath == null) return false;
-    final fileObj = File(file.localPath!);
-    if (!fileObj.existsSync()) return false;
+    final hasBytes = file.bytes != null;
+    final File? fileObj = (!kIsWeb && file.localPath != null) ? File(file.localPath!) : null;
+    if (!hasBytes && (fileObj == null || !fileObj.existsSync())) return false;
 
-    // 1. Try High-Speed Direct LAN first (if target has local IPs)
+    // 1. Try High-Speed Direct LAN first (Native only)
     final client = _lanClient;
-    if (!kIsWeb && client != null && targetDevice.lanIps.isNotEmpty && targetDevice.listenPort != null) {
+    if (!kIsWeb && client != null && fileObj != null && targetDevice.lanIps.isNotEmpty && targetDevice.listenPort != null) {
       for (final ip in targetDevice.lanIps) {
         try {
           final ok = await client.streamFile(
@@ -432,40 +469,57 @@ class SmartRouter {
       }
     }
 
-    // 2. Fall back to WebRTC WAN (Different network / Cellular data)
-    debugPrint('[SmartRouter] LAN route unreachable. Connecting via WebRTC Signaling Relay...');
+    // 2. Fall back to WebRTC WAN (works across PC Web, Android PWA, Desktop, Mobile)
+    debugPrint('[SmartRouter] Connecting via WebRTC Signaling Relay for ${targetDevice.alias}...');
     try {
       final connected = await connectWebRtc(targetDevice.id);
       if (connected) {
         debugPrint('[SmartRouter] WebRTC connected! Streaming file over WebRTC WAN...');
-        final ok = await _webRtcService.streamFile(
-          file: fileObj,
-          sessionId: sessionId,
-          metadata: file,
-          onProgress: onProgress,
-        );
+        final ok = hasBytes
+            ? await _webRtcService.streamBytes(
+                bytes: file.bytes!,
+                sessionId: sessionId,
+                metadata: file,
+                onProgress: onProgress,
+              )
+            : await _webRtcService.streamFile(
+                file: fileObj!,
+                sessionId: sessionId,
+                metadata: file,
+                onProgress: onProgress,
+              );
         if (ok) return true;
       }
     } catch (_) {}
 
     // 3. Fall back to Encrypted Cloud Relay (Bypasses strict carrier CGNAT)
-    debugPrint('[SmartRouter] WebRTC unreachable. Falling back to Encrypted Cloud Relay for ${targetDevice.alias}...');
+    debugPrint('[SmartRouter] WebRTC unreachable. Falling back to Cloud Relay for ${targetDevice.alias}...');
     final topic = '${SignalingRelayService.topicPrefix}_node_${targetDevice.id}';
-    final fileUrl = await _signalingRelay.uploadFileAttachment(
-      topic: topic,
-      file: fileObj,
-      fileName: file.name,
-      onProgress: (sent, total) => onProgress(sent),
-    );
+    final int totalSize = hasBytes ? file.bytes!.length : await fileObj!.length();
+    final fileUrl = hasBytes
+        ? await _signalingRelay.uploadFileBytes(
+            topic: topic,
+            bytes: file.bytes!,
+            fileName: file.name,
+            onProgress: (sent, total) => onProgress(sent),
+          )
+        : await _signalingRelay.uploadFileStream(
+            topic: topic,
+            byteStream: fileObj!.openRead(),
+            totalBytes: totalSize,
+            fileName: file.name,
+            onProgress: (sent, total) => onProgress(sent),
+          );
     if (fileUrl != null) {
       await _signalingRelay.sendSignal(
         topic: topic,
         message: {
           'type': 'RELAY_FILE_OFFER',
           'from': localDevice.id,
+          'ts': DateTime.now().millisecondsSinceEpoch,
           'url': fileUrl,
           'fileName': file.name,
-          'fileSize': await fileObj.length(),
+          'fileSize': totalSize,
           'sessionId': sessionId,
         },
       );
@@ -490,60 +544,104 @@ class SmartRouter {
     );
   }
 
-  /// Stream a file directly to a recipient using a 6-digit PIN across the internet
+  /// Stream a file directly to a recipient using a 6-digit PIN across LAN/Internet (Web & Native)
   Future<bool> streamFileToPin({
     required String pin,
     required SharedFileMetadata file,
     required String sessionId,
     required Function(int sentBytes) onProgress,
   }) async {
-    if (file.localPath == null) return false;
-    final fileObj = File(file.localPath!);
-    if (!fileObj.existsSync()) return false;
+    final hasBytes = file.bytes != null;
+    final File? fileObj = (!kIsWeb && file.localPath != null) ? File(file.localPath!) : null;
+    if (!hasBytes && (fileObj == null || !fileObj.existsSync())) return false;
 
     final cleanPin = pin.replaceAll(RegExp(r'\s+|-'), '');
 
-    // 1. Try high-speed WebRTC DataChannel first
+    // 1. Try high-speed WebRTC DataChannel first (works directly on same Wi-Fi & over internet!)
     try {
       final connected = await connectWebRtcByPin(cleanPin);
       if (connected) {
         debugPrint('[SmartRouter] WebRTC connected! Streaming file over WebRTC...');
-        final ok = await _webRtcService.streamFile(
-          file: fileObj,
-          sessionId: sessionId,
-          metadata: file,
-          onProgress: onProgress,
-        );
+        final ok = hasBytes
+            ? await _webRtcService.streamBytes(
+                bytes: file.bytes!,
+                sessionId: sessionId,
+                metadata: file,
+                onProgress: onProgress,
+              )
+            : await _webRtcService.streamFile(
+                file: fileObj!,
+                sessionId: sessionId,
+                metadata: file,
+                onProgress: onProgress,
+              );
         if (ok) return true;
       }
     } catch (e) {
       debugPrint('[SmartRouter] WebRTC PIN attempt failed: $e');
     }
 
-    // 2. Fall back to Encrypted Cloud Relay (Bypasses carrier CGNAT/firewalls)
-    debugPrint('[SmartRouter] WebRTC unreachable. Streaming file via Encrypted Cloud Relay for PIN $cleanPin...');
+    // 2. Fall back to Cloud Relay (Bypasses carrier CGNAT/firewalls)
+    debugPrint('[SmartRouter] WebRTC unreachable. Streaming file via Cloud Relay for PIN $cleanPin...');
     final topic = '${SignalingRelayService.topicPrefix}_pin_$cleanPin';
-    final fileUrl = await _signalingRelay.uploadFileAttachment(
-      topic: topic,
-      file: fileObj,
-      fileName: file.name,
-      onProgress: (sent, total) => onProgress(sent),
-    );
+    final int totalSize = hasBytes ? file.bytes!.length : await fileObj!.length();
+    final fileUrl = hasBytes
+        ? await _signalingRelay.uploadFileBytes(
+            topic: topic,
+            bytes: file.bytes!,
+            fileName: file.name,
+            onProgress: (sent, total) => onProgress(sent),
+          )
+        : await _signalingRelay.uploadFileStream(
+            topic: topic,
+            byteStream: fileObj!.openRead(),
+            totalBytes: totalSize,
+            fileName: file.name,
+            onProgress: (sent, total) => onProgress(sent),
+          );
     if (fileUrl != null) {
       await _signalingRelay.sendSignal(
         topic: topic,
         message: {
           'type': 'RELAY_FILE_OFFER',
           'from': localDevice.id,
+          'ts': DateTime.now().millisecondsSinceEpoch,
           'url': fileUrl,
           'fileName': file.name,
-          'fileSize': await fileObj.length(),
+          'fileSize': totalSize,
           'sessionId': sessionId,
         },
       );
       return true;
     }
     return false;
+  }
+
+  /// Send text or link to a remote receiver using a 6-digit PIN
+  Future<bool> sendTextToPin({
+    required String pin,
+    required String text,
+  }) async {
+    final cleanPin = pin.replaceAll(RegExp(r'\s+|-'), '');
+    try {
+      final connected = await connectWebRtcByPin(cleanPin);
+      if (connected) {
+        await _webRtcService.sendText(text);
+        return true;
+      }
+    } catch (_) {}
+
+    // Fallback to encrypted signaling relay message if WebRTC ICE fails
+    return await _signalingRelay.sendToPin(
+      pin: cleanPin,
+      message: {
+        'type': 'RELAY_TEXT',
+        'from': localDevice.id,
+        'alias': localDevice.alias,
+        'ts': DateTime.now().millisecondsSinceEpoch,
+        'text': text,
+      },
+    );
   }
 
   /// Send bidirectional pairing handshake to a remote peer over LAN
@@ -565,7 +663,7 @@ class SmartRouter {
     return false;
   }
 
-  /// Automatically select best route (LAN direct or WAN WebRTC) and beam text
+  /// Automatically select best route (LAN direct, WebRTC WAN, or Relay) and beam text
   Future<TransferRoute> sendText({
     required Device targetDevice,
     required String text,
@@ -588,11 +686,26 @@ class SmartRouter {
     }
 
     // WebRTC WAN fallback
-    if (!_webRtcService.isConnected) {
-      await connectWebRtc(targetDevice.id);
+    final connected = await connectWebRtc(targetDevice.id);
+    if (connected && _webRtcService.isConnected) {
+      await _webRtcService.sendText(text);
+      return TransferRoute.wanWebRTC;
     }
-    await _webRtcService.sendText(text);
-    return TransferRoute.wanWebRTC;
+
+    // Signaling relay fallback for text when behind strict symmetric NAT
+    final relayed = await _signalingRelay.sendToDevice(
+      targetDeviceId: targetDevice.id,
+      message: {
+        'type': 'RELAY_TEXT',
+        'from': localDevice.id,
+        'alias': localDevice.alias,
+        'ts': DateTime.now().millisecondsSinceEpoch,
+        'text': text,
+      },
+    );
+    if (relayed) return TransferRoute.wanWebRTC;
+
+    throw Exception('Unable to reach ${targetDevice.alias}');
   }
 
   Future<bool> _handleIncomingTransferApproval(

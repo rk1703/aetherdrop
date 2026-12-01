@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../core/models/file_metadata.dart';
+import 'platform/web_download.dart';
 
 enum WebRtcConnectionState {
   disconnected,
@@ -35,6 +36,7 @@ class WebRtcService {
 
   // Active receiving file state
   IOSink? _currentFileSink;
+  BytesBuilder? _webReceivedBytes;
   String? _currentSessionId;
   String? _currentFileName;
   String? _currentSavedPath;
@@ -44,6 +46,7 @@ class WebRtcService {
   // ICE Candidate queue to prevent candidates dropping before remote description is set
   final List<RTCIceCandidate> _queuedCandidates = [];
   bool _hasRemoteDescription = false;
+  bool _isSettingRemoteDescription = false;
 
   // Ultra-fast reliable public STUN servers (Google + Cloudflare)
   static final Map<String, dynamic> iceConfiguration = {
@@ -64,6 +67,7 @@ class WebRtcService {
   }) async {
     _queuedCandidates.clear();
     _hasRemoteDescription = false;
+    _isSettingRemoteDescription = false;
     await closeConnection();
 
     _peerConnection = await createPeerConnection(iceConfiguration);
@@ -128,8 +132,18 @@ class WebRtcService {
 
   /// Set remote answer (for Sender)
   Future<void> setRemoteAnswer(RTCSessionDescription answer) async {
-    await _peerConnection!.setRemoteDescription(answer);
-    await _drainQueuedCandidates();
+    if (_peerConnection == null || _hasRemoteDescription || _isSettingRemoteDescription) {
+      return;
+    }
+    _isSettingRemoteDescription = true;
+    try {
+      await _peerConnection!.setRemoteDescription(answer);
+      await _drainQueuedCandidates();
+    } catch (e) {
+      debugPrint('[WebRtcService] setRemoteAnswer error: $e');
+    } finally {
+      _isSettingRemoteDescription = false;
+    }
   }
 
   /// Add incoming ICE candidate (queues until remote description is set)
@@ -172,7 +186,16 @@ class WebRtcService {
     _dataChannel!.onMessage = (RTCDataChannelMessage message) async {
       if (message.isBinary) {
         // Incoming binary chunk of current file
-        if (_currentFileSink != null) {
+        if (kIsWeb && _webReceivedBytes != null) {
+          _webReceivedBytes!.add(message.binary);
+          _currentReceivedBytes += message.binary.length;
+          onFileProgress?.call(
+            _currentSessionId ?? 'webrtc',
+            _currentFileName ?? 'file',
+            _currentReceivedBytes,
+            _currentFileSize,
+          );
+        } else if (_currentFileSink != null) {
           _currentFileSink!.add(message.binary);
           _currentReceivedBytes += message.binary.length;
           onFileProgress?.call(
@@ -211,6 +234,12 @@ class WebRtcService {
     _currentFileSize = msg['fileSize'] as int? ?? 0;
     _currentReceivedBytes = 0;
 
+    if (kIsWeb) {
+      _webReceivedBytes = BytesBuilder(copy: false);
+      _currentSavedPath = 'Browser Downloads';
+      return;
+    }
+
     String targetDir = '';
     if (getDownloadDirectory != null) {
       targetDir = await getDownloadDirectory!();
@@ -241,6 +270,20 @@ class WebRtcService {
   }
 
   Future<void> _handleIncomingFileEnd(Map<String, dynamic> msg) async {
+    if (kIsWeb && _webReceivedBytes != null) {
+      final bytes = _webReceivedBytes!.takeBytes();
+      _webReceivedBytes = null;
+      final fileName = _currentFileName ?? 'file';
+      final savedLabel = await saveBytesToBrowserDownload(fileName, bytes);
+      onFileCompleted?.call(
+        _currentSessionId ?? 'webrtc',
+        fileName,
+        savedLabel.isNotEmpty ? savedLabel : 'Browser Downloads',
+        _currentReceivedBytes,
+      );
+      return;
+    }
+
     if (_currentFileSink != null) {
       await _currentFileSink!.flush();
       await _currentFileSink!.close();
@@ -258,12 +301,67 @@ class WebRtcService {
   }
 
   Future<void> _abortCurrentFileSink() async {
+    _webReceivedBytes = null;
     if (_currentFileSink != null) {
       try {
         await _currentFileSink!.close();
       } catch (_) {}
       _currentFileSink = null;
     }
+  }
+
+  /// Stream raw bytes over WebRTC DataChannel (used by Web/PWA and small buffers)
+  Future<bool> streamBytes({
+    required Uint8List bytes,
+    required String sessionId,
+    required SharedFileMetadata metadata,
+    required Function(int sentBytes) onProgress,
+  }) async {
+    if (_dataChannel == null || _dataChannel!.state != RTCDataChannelState.RTCDataChannelOpen) {
+      return false;
+    }
+
+    final fileSize = bytes.length;
+    final startHeader = jsonEncode({
+      'type': 'FILE_START',
+      'sessionId': sessionId,
+      'fileName': metadata.name,
+      'fileSize': fileSize,
+    });
+    await _dataChannel!.send(RTCDataChannelMessage(startHeader));
+
+    const chunkSize = 16384; // 16 KB safe cross-browser SCTP chunk size
+    int sentBytes = 0;
+    int chunkCount = 0;
+
+    while (sentBytes < fileSize) {
+      if (_dataChannel == null || _dataChannel!.state != RTCDataChannelState.RTCDataChannelOpen) {
+        return false;
+      }
+      while ((_dataChannel?.bufferedAmount ?? 0) > 1024 * 1024) {
+        await Future.delayed(const Duration(milliseconds: 20));
+      }
+
+      final end = (sentBytes + chunkSize < fileSize) ? sentBytes + chunkSize : fileSize;
+      final slice = Uint8List.sublistView(bytes, sentBytes, end);
+      await _dataChannel!.send(RTCDataChannelMessage.fromBinary(slice));
+      sentBytes = end;
+      onProgress(sentBytes);
+
+      chunkCount++;
+      if (chunkCount % 16 == 0) {
+        await Future.delayed(Duration.zero);
+      }
+    }
+
+    final endHeader = jsonEncode({
+      'type': 'FILE_END',
+      'sessionId': sessionId,
+      'fileName': metadata.name,
+      'totalBytes': sentBytes,
+    });
+    await _dataChannel!.send(RTCDataChannelMessage(endHeader));
+    return true;
   }
 
   /// Stream a file over WebRTC DataChannel with backpressure
@@ -287,19 +385,27 @@ class WebRtcService {
     });
     await _dataChannel!.send(RTCDataChannelMessage(startHeader));
 
-    // 2. Stream binary chunks (32 KB chunk size for WebRTC reliability)
+    // 2. Stream binary chunks sliced to 16 KB for cross-browser WebRTC compatibility
+    const chunkSize = 16384;
     final stream = file.openRead();
     int sentBytes = 0;
 
     await for (final chunk in stream) {
-      // Backpressure: if buffer exceeds 2MB, wait for it to clear
-      while ((_dataChannel!.bufferedAmount ?? 0) > 2 * 1024 * 1024) {
-        await Future.delayed(const Duration(milliseconds: 20));
+      int offset = 0;
+      while (offset < chunk.length) {
+        if (_dataChannel == null || _dataChannel!.state != RTCDataChannelState.RTCDataChannelOpen) {
+          return false;
+        }
+        while ((_dataChannel?.bufferedAmount ?? 0) > 1024 * 1024) {
+          await Future.delayed(const Duration(milliseconds: 20));
+        }
+        final end = (offset + chunkSize < chunk.length) ? offset + chunkSize : chunk.length;
+        final slice = Uint8List.fromList(chunk.sublist(offset, end));
+        await _dataChannel!.send(RTCDataChannelMessage.fromBinary(slice));
+        sentBytes += slice.length;
+        offset = end;
+        onProgress(sentBytes);
       }
-
-      await _dataChannel!.send(RTCDataChannelMessage.fromBinary(Uint8List.fromList(chunk)));
-      sentBytes += chunk.length;
-      onProgress(sentBytes);
     }
 
     // 3. Send file complete header
